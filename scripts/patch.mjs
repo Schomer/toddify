@@ -15,7 +15,7 @@ const SPOTIFY_UNPACKED = path.join(SPOTIFY_APPS_DIR, "xpui");
 const MARKER_NAME = ".toddify-patched";
 const PKG_JSON = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
 const TODDIFY_VERSION = String(PKG_JSON.version || "0.1.0");
-const TODDIFY_GITHUB_REPO = "schomer/toddify";
+const TODDIFY_GITHUB_REPO = "Schomer/toddify";
 const BUILD_ID = `${TODDIFY_VERSION}+${Date.now().toString(36)}`;
 
 if (!fs.existsSync(SPOTIFY_SPA) && !fs.existsSync(BACKUP_SPA)) {
@@ -77,7 +77,7 @@ const gqlOpsCount = Object.keys(extractOut.gqlOps).length;
 
 // Step 2: Assemble src/*.js into a single classic IIFE (/toddify.js) so CEF loads it
 // identically to /xpui-snapshot.js without ES module / CORS quirks.
-const orderedModules = ["icons.js", "spotify.js", "views.js", "main.js"];
+const orderedModules = ["icons.js", "color.js", "spotify.js", "views.js", "main.js"];
 const strippedParts = orderedModules.map((file) => {
   const raw = fs.readFileSync(path.join(SRC_DIR, file), "utf8");
   const stripped = raw

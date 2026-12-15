@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import SwiftUI
 
-private let githubRepo = "schomer/toddify"
+private let githubRepo = "Schomer/toddify"
 private let githubRawBase = "https://raw.githubusercontent.com/\(githubRepo)/main"
 private let spotifyAppURL = URL(fileURLWithPath: "/Applications/Spotify.app")
 private let spotifyAppsDir = URL(fileURLWithPath: "/Applications/Spotify.app/Contents/Resources/Apps")
