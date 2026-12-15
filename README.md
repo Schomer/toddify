@@ -4,7 +4,7 @@ A minimal, clean interface for Spotify Desktop on macOS.
 
 ## Install
 
-1. Download the latest `Toddify-*.zip` from the [Releases](https://github.com/Schomer/toddify/releases) page.
+1. Download [Toddify.zip](https://github.com/Schomer/toddify/releases/latest/download/Toddify.zip) (or browse all versions on the [Releases](https://github.com/Schomer/toddify/releases) page).
 2. Unzip it and move **Toddify.app** to your Applications folder.
 3. Open **Toddify.app** and click **Install Toddify**.
 4. Click **Restart Spotify**.

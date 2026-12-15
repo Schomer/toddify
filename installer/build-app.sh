@@ -64,9 +64,12 @@ else
   echo "Skipping Developer ID signing (set DEVELOPER_ID=\"Developer ID Application: ...\" to sign for distribution)."
 fi
 
-# Package zip for sharing
+# Package zip for sharing (versioned + stable Toddify.zip)
 ZIP_PATH="$DIST_DIR/Toddify-$VERSION.zip"
-rm -f "$ZIP_PATH"
+STABLE_ZIP_PATH="$DIST_DIR/Toddify.zip"
+rm -f "$ZIP_PATH" "$STABLE_ZIP_PATH"
 ditto -c -k --keepParent "$APP_DIR" "$ZIP_PATH"
+cp "$ZIP_PATH" "$STABLE_ZIP_PATH"
 echo "Created: $APP_DIR"
 echo "Created: $ZIP_PATH"
+echo "Created: $STABLE_ZIP_PATH"
