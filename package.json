@@ -1,0 +1,12 @@
+{
+  "name": "toddify",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Custom minimal frontend injected into Spotify Desktop for macOS",
+  "scripts": {
+    "apply": "node scripts/patch.mjs",
+    "restore": "node scripts/restore.mjs",
+    "build:app": "bash installer/build-app.sh"
+  }
+}
