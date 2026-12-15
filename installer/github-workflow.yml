@@ -39,19 +39,21 @@ jobs:
         run: bash installer/build-app.sh
 
       - name: Notarize Toddify.app (if configured)
-        if: ${{ secrets.APPLE_DEVELOPER_ID != '' && secrets.APPLE_ID != '' && secrets.APPLE_APP_PASSWORD != '' && secrets.APPLE_TEAM_ID != '' }}
+        if: ${{ secrets.APPLE_DEVELOPER_ID != '' && secrets.ASC_API_KEY_P8 != '' && secrets.ASC_API_KEY_ID != '' && secrets.ASC_API_ISSUER_ID != '' }}
         env:
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+          ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
         run: |
           VERSION="$(python3 -c "import json; print(json.load(open('package.json'))['version'])")"
           ZIP_PATH="dist/Toddify-$VERSION.zip"
+          printf '%s\n' "$ASC_API_KEY_P8" > "$RUNNER_TEMP/AuthKey.p8"
           xcrun notarytool submit "$ZIP_PATH" \
-            --apple-id "$APPLE_ID" \
-            --password "$APPLE_APP_PASSWORD" \
-            --team-id "$APPLE_TEAM_ID" \
+            --key "$RUNNER_TEMP/AuthKey.p8" \
+            --key-id "$ASC_API_KEY_ID" \
+            --issuer "$ASC_API_ISSUER_ID" \
             --wait
+          rm -f "$RUNNER_TEMP/AuthKey.p8"
           xcrun stapler staple "dist/Toddify.app"
           rm -f "$ZIP_PATH"
           ditto -c -k --keepParent "dist/Toddify.app" "$ZIP_PATH"
