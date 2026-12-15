@@ -33,6 +33,72 @@ function resolveGenreTint(color, title) {
   return FALLBACK_GENRE_TINTS[hash % FALLBACK_GENRE_TINTS.length];
 }
 
+let curvedSliderSeq = 0;
+
+export function buildCurvedSliderGeometry(ratio, width = 260, height = 26) {
+  const w = Math.max(72, Math.round(Number(width) || 260));
+  const h = height;
+  const pad = 6;
+  const baseY = 19;
+  const peakY = 8;
+  const clamped = Math.min(1, Math.max(0, Number(ratio) || 0));
+  const cx = pad + (w - pad * 2) * clamped;
+  const halfW = Math.min(20, Math.max(12, (w - pad * 2) * 0.14));
+  const leftX = Math.max(pad, cx - halfW);
+  const rightX = Math.min(w - pad, cx + halfW);
+
+  const lSpan = cx - leftX;
+  const rSpan = rightX - cx;
+
+  let d = `M ${pad} ${baseY}`;
+  if (leftX > pad + 0.25) {
+    d += ` L ${leftX.toFixed(2)} ${baseY}`;
+  }
+  if (lSpan > 0.25) {
+    const c1x = (leftX + lSpan * 0.52).toFixed(2);
+    const c2x = (cx - lSpan * 0.48).toFixed(2);
+    d += ` C ${c1x} ${baseY}, ${c2x} ${peakY}, ${cx.toFixed(2)} ${peakY}`;
+  } else {
+    d += ` M ${cx.toFixed(2)} ${peakY}`;
+  }
+  if (rSpan > 0.25) {
+    const c3x = (cx + rSpan * 0.48).toFixed(2);
+    const c4x = (rightX - rSpan * 0.52).toFixed(2);
+    d += ` C ${c3x} ${peakY}, ${c4x} ${baseY}, ${rightX.toFixed(2)} ${baseY}`;
+  }
+  if (w - pad > rightX + 0.25) {
+    d += ` L ${w - pad} ${baseY}`;
+  }
+  return { w, h, cx: Number(cx.toFixed(2)), baseY, d };
+}
+
+function renderCurvedSlider({ min = 0, max = 100, value = 0, action = "", ariaLabel = "" }) {
+  const clipId = `td-cs-${++curvedSliderSeq}`;
+  const ratio = max > min ? Math.min(1, Math.max(0, (value - min) / (max - min))) : 0;
+  const g = buildCurvedSliderGeometry(ratio, 260, 26);
+  return `<div class="td-curved-slider">
+    <svg class="td-curved-svg" viewBox="0 0 ${g.w} ${g.h}" aria-hidden="true">
+      <defs>
+        <clipPath id="${clipId}">
+          <rect class="td-curved-clip-rect" x="0" y="0" width="${g.cx}" height="${g.h}" />
+        </clipPath>
+      </defs>
+      <path class="td-curved-track" d="${g.d}" />
+      <path class="td-curved-fill" d="${g.d}" clip-path="url(#${clipId})" />
+      <circle class="td-curved-dot" cx="${g.cx}" cy="${g.baseY}" r="4" />
+    </svg>
+    <input
+      class="td-range"
+      type="range"
+      min="${min}"
+      max="${max}"
+      value="${value}"
+      data-action="${esc(action)}"
+      aria-label="${esc(ariaLabel)}"
+    />
+  </div>`;
+}
+
 function renderThumb(url, { round = false, alt = "", cls = "td-thumb", iconSize = 16 } = {}) {
   const roundCls = round ? " is-round" : "";
   if (url) {
@@ -56,12 +122,50 @@ function renderScopeBanner(scopeLabel, query) {
   </div>`;
 }
 
-export function renderViewToggle(viewMode) {
+function resolvePlayingSidebarMeta(playerState, inspectedUri) {
+  const hasSource = Boolean(
+    playerState && (playerState.contextUri || playerState.albumUri || playerState.artistUri)
+  );
+  let targetUri = "";
+  if (playerState) {
+    const ctx = playerState.contextUri || "";
+    const isInspectableCtx =
+      ctx.includes(":playlist:") ||
+      ctx.includes(":album:") ||
+      ctx.includes(":artist:") ||
+      ctx.includes(":station:") ||
+      ctx.includes(":collection");
+    targetUri = isInspectableCtx ? ctx : playerState.albumUri || playerState.artistUri || "";
+  }
+  const isActive = Boolean(
+    inspectedUri &&
+      targetUri &&
+      (inspectedUri === targetUri ||
+        (inspectedUri.includes(":collection") && targetUri.includes(":collection")))
+  );
+  const title = isActive
+    ? "Hide Playing List Sidebar"
+    : playerState?.contextName
+      ? `Show in Sidebar — ${playerState.contextName}`
+      : playerState?.albumName
+        ? `Show in Sidebar — ${playerState.albumName}`
+        : "Show Playing Track in Sidebar";
+  return { hasSource, isActive, title };
+}
+
+export function renderViewToggle(
+  viewMode,
+  { playerState = null, inspectedUri = null, showSidebarBtn = true } = {}
+) {
   const mode = viewMode === "list" ? "list" : "cards";
-  return `<div class="td-view-toggle" role="group" aria-label="View layout">
-    <button class="td-toggle-btn" type="button" data-view-mode="cards" aria-pressed="${mode === "cards"}" title="Cards view" aria-label="Cards view">${icons.grid(14)}<span>Cards</span></button>
-    <button class="td-toggle-btn" type="button" data-view-mode="list" aria-pressed="${mode === "list"}" title="List view" aria-label="List view">${icons.list(14)}<span>List</span></button>
+  const toggleHtml = `<div class="td-view-toggle" role="group" aria-label="View layout">
+    <button class="td-toggle-btn" type="button" data-view-mode="cards" aria-pressed="${mode === "cards"}" title="Cards view" aria-label="Cards view">${icons.grid(14)}</button>
+    <button class="td-toggle-btn" type="button" data-view-mode="list" aria-pressed="${mode === "list"}" title="List view" aria-label="List view">${icons.list(14)}</button>
   </div>`;
+  if (!showSidebarBtn) return toggleHtml;
+  const { hasSource, isActive, title } = resolvePlayingSidebarMeta(playerState, inspectedUri);
+  const sidebarBtn = `<button class="td-playing-sidebar-btn${isActive ? " is-active" : ""}" type="button" data-action="toggle-playing-sidebar" aria-pressed="${isActive}" title="${esc(title)}" aria-label="${esc(title)}"${hasSource ? "" : " disabled"}>${icons.sidebarRight(15)}</button>`;
+  return `${toggleHtml}${sidebarBtn}`;
 }
 
 function previewAttrs({ title, subtitle, image, kind }) {
@@ -98,6 +202,12 @@ function isContextPlaying(playerState, uri) {
     playerState.albumUri === uri ||
     playerState.uri === uri
   );
+}
+
+function isContextActive(playerState, uri) {
+  if (!playerState || !uri) return false;
+  if (playerState.contextUri) return playerState.contextUri === uri;
+  return playerState.albumUri === uri || playerState.uri === uri;
 }
 
 function renderTrackRadioButton(uri, title = "", size = 14) {
@@ -364,7 +474,7 @@ export function renderHomeView({
       <h1 class="td-page-title">Home</h1>
       <p class="td-page-subtitle">Recent releases from bands you follow and picks in your genres</p>
     </div>
-    <div class="td-page-actions">${renderViewToggle(viewMode)}</div>
+    <div class="td-page-actions">${renderViewToggle(viewMode, { playerState, inspectedUri })}</div>
   </div>`;
 
   const playingCtx = playerState?.contextUri || "";
@@ -612,7 +722,7 @@ export function renderRecentsView({
       <h1 class="td-page-title">Recents</h1>
       <p class="td-page-subtitle">Recent playlists, radio stations, albums, and artists</p>
     </div>
-    <div class="td-page-actions">${renderViewToggle(viewMode)}</div>
+    <div class="td-page-actions">${renderViewToggle(viewMode, { playerState, inspectedUri })}</div>
   </div>`;
 
   if (loading && !items.length) {
@@ -734,14 +844,20 @@ export function renderLovedView({
   const isLovedPlaying = usingCustom
     ? isContextPlaying(playerState, customPl.uri)
     : Boolean(playerState && !playerState.isPaused && playerState.contextUri?.includes(":collection"));
+  const isLovedActive = usingCustom
+    ? isContextActive(playerState, customPl.uri)
+    : Boolean(playerState && playerState.contextUri?.includes(":collection"));
+  const isLovedShuffled = isLovedActive && Boolean(playerState?.isShuffled);
   const playBtnAttrs = isLovedPlaying
     ? `data-action="toggle-play"`
     : usingCustom
       ? `data-play-uri="${esc(customPl.uri)}"`
       : `data-play-loved="play"`;
-  const shuffleBtnAttrs = usingCustom
-    ? `data-shuffle-uri="${esc(customPl.uri)}"`
-    : `data-play-loved="shuffle"`;
+  const shuffleBtnAttrs = isLovedActive
+    ? `data-action="toggle-shuffle"`
+    : usingCustom
+      ? `data-shuffle-uri="${esc(customPl.uri)}"`
+      : `data-play-loved="shuffle"`;
 
   const headerHtml = `<div class="td-page-header">
     <div>
@@ -750,8 +866,8 @@ export function renderLovedView({
     </div>
     <div class="td-page-actions">
       <button class="td-primary-btn" type="button" ${playBtnAttrs}>${isLovedPlaying ? icons.pause(14) : icons.play(14)}<span>${isLovedPlaying ? "Pause" : "Play"}</span></button>
-      <button class="td-subtle-btn" type="button" ${shuffleBtnAttrs}>${icons.shuffle(14)}<span>Shuffle</span></button>
-      ${renderViewToggle(viewMode)}
+      <button class="td-subtle-btn${isLovedShuffled ? " is-active" : ""}" type="button" ${shuffleBtnAttrs} aria-pressed="${isLovedShuffled}">${icons.shuffle(14)}<span>Shuffle</span></button>
+      ${renderViewToggle(viewMode, { playerState, inspectedUri })}
     </div>
   </div>`;
 
@@ -1234,7 +1350,7 @@ export function renderBrowseHubView({
         <h1 class="td-page-title">Browse</h1>
         <p class="td-page-subtitle">Explore Genres, Playlists, and Radio</p>
       </div>
-      <div class="td-page-actions">${renderViewToggle(viewMode)}</div>
+      <div class="td-page-actions">${renderViewToggle(viewMode, { playerState, inspectedUri })}</div>
     </div>
     <div class="td-filters" role="group" aria-label="Browse categories">${tabChips}</div>
     ${renderScopeBanner(`Browse · ${sectionTitle}`, q)}
@@ -1283,7 +1399,7 @@ export function renderBrowseView({
     <div>
       <h1 class="td-page-title">${esc(title)}</h1>
     </div>
-    <div class="td-page-actions">${renderViewToggle(viewMode)}</div>
+    <div class="td-page-actions">${renderViewToggle(viewMode, { playerState, inspectedUri })}</div>
   </div>`;
 
   if (loading && !page) {
@@ -1462,6 +1578,8 @@ export function renderDetailView({
       : [esc(detail.subtitle), esc(detail.meta)].filter(Boolean).join(" · ");
 
   const isDetailPlaying = isContextPlaying(playerState, detail.uri);
+  const isDetailActive = isContextActive(playerState, detail.uri);
+  const isDetailShuffled = isDetailActive && Boolean(playerState?.isShuffled);
 
   const header = `<div class="td-detail-header">
     ${thumb}
@@ -1472,7 +1590,7 @@ export function renderDetailView({
     </div>
     <div class="td-detail-actions">
       <button class="td-primary-btn" type="button" ${isDetailPlaying ? 'data-action="toggle-play"' : `data-play-uri="${esc(detail.uri)}"`}>${isDetailPlaying ? icons.pause(14) : icons.play(14)}<span>${isDetailPlaying ? "Pause" : "Play"}</span></button>
-      <button class="td-subtle-btn" type="button" data-shuffle-uri="${esc(detail.uri)}">${icons.shuffle(14)}<span>Shuffle</span></button>
+      <button class="td-subtle-btn${isDetailShuffled ? " is-active" : ""}" type="button" ${isDetailActive ? 'data-action="toggle-shuffle"' : `data-shuffle-uri="${esc(detail.uri)}"`} aria-pressed="${isDetailShuffled}">${icons.shuffle(14)}<span>Shuffle</span></button>
       ${renderSaveButton(detail.uri, detail.kind, isSaved)}
       ${renderPinButton({
         uri: detail.uri,
@@ -1583,7 +1701,7 @@ export function renderDetailView({
             <h2 class="td-section-title">Albums</h2>
             <div class="td-page-actions">
               <span class="td-section-count">${albums.length}</span>
-              ${renderViewToggle(viewMode)}
+              ${renderViewToggle(viewMode, { playerState, inspectedUri })}
             </div>
           </div>
           ${renderReleaseCollection(albums)}
@@ -1596,7 +1714,7 @@ export function renderDetailView({
             <h2 class="td-section-title">Singles &amp; EPs</h2>
             <div class="td-page-actions">
               <span class="td-section-count">${singles.length}</span>
-              ${!albums.length ? renderViewToggle(viewMode) : ""}
+              ${!albums.length ? renderViewToggle(viewMode, { playerState, inspectedUri }) : ""}
             </div>
           </div>
           ${renderReleaseCollection(singles)}
@@ -1745,6 +1863,7 @@ export function hasInspectorPlayingTrack(playerState, uri, data) {
 
 export function buildInspectorParts({
   open,
+  expanded = false,
   loading,
   error,
   uri,
@@ -1752,6 +1871,9 @@ export function buildInspectorParts({
   data,
   playerState,
   lovedTrackSet = null,
+  playerLoved = false,
+  playerLovedBusy = false,
+  isPipOpen = false,
   isSaved = false,
   isPinned = false,
   pinnedUris = null,
@@ -1773,7 +1895,8 @@ export function buildInspectorParts({
   const pinned = Boolean(
     isPinned || (pinnedUris && typeof pinnedUris.has === "function" && pinnedUris.has(uri))
   );
-  const hasNowPlaying = hasInspectorPlayingTrack(playerState, uri, data);
+  const hasAnyPlayingTrack = Boolean(playerState?.uri && playerState?.name);
+  const hasNowPlaying = hasInspectorPlayingTrack(playerState, uri, data) || (expanded && hasAnyPlayingTrack);
 
   const artHtml = image
     ? `<img class="td-inspector-art${isArtist ? " is-round" : ""}" src="${esc(image)}" alt="${esc(title)}" />`
@@ -1791,10 +1914,21 @@ export function buildInspectorParts({
   `;
 
   const isInspPlaying = isContextPlaying(playerState, uri);
+  const isInspActive = isContextActive(playerState, uri);
+  const isInspShuffled = isInspActive && Boolean(playerState?.isShuffled);
   const playLabel = isInspPlaying ? "Pause" : "Play";
+  const showBarPlay = !hasNowPlaying || !isInspActive;
   const actionsHtml = `
-    <button class="td-primary-btn td-icon-only" type="button" ${isInspPlaying ? 'data-action="toggle-play"' : `data-play-uri="${esc(uri)}"`} title="${playLabel}" aria-label="${playLabel}">${isInspPlaying ? icons.pause(14) : icons.play(14)}</button>
-    <button class="td-subtle-btn td-icon-only" type="button" data-shuffle-uri="${esc(uri)}" title="Shuffle" aria-label="Shuffle">${icons.shuffle(14)}</button>
+    ${
+      showBarPlay
+        ? `<button class="td-primary-btn td-icon-only" type="button" ${isInspPlaying ? 'data-action="toggle-play"' : `data-play-uri="${esc(uri)}"`} title="${playLabel}" aria-label="${playLabel}">${isInspPlaying ? icons.pause(14) : icons.play(14)}</button>`
+        : ""
+    }
+    ${
+      !hasNowPlaying
+        ? `<button class="td-subtle-btn td-icon-only${isInspShuffled ? " is-active" : ""}" type="button" ${isInspActive ? 'data-action="toggle-shuffle"' : `data-shuffle-uri="${esc(uri)}"`} aria-pressed="${isInspShuffled}" title="Shuffle" aria-label="Shuffle">${icons.shuffle(14)}</button>`
+        : ""
+    }
     ${renderSaveButton(uri, kind, isSaved, { iconOnly: true })}
     ${renderPinButton({ uri, title, subtitle, image, kind, isPinned: pinned, iconOnly: true })}
     ${
@@ -1809,16 +1943,62 @@ export function buildInspectorParts({
   const nowTrackArtist = hasNowPlaying ? playerState?.artistText || "" : "";
   const nowArtHtml = hasNowPlaying
     ? nowTrackImage
-      ? `<img class="td-inspector-now-art" src="${esc(nowTrackImage)}" alt="${esc(playerState?.albumName || nowTrackTitle)}" data-action="open-player" title="Open Player Mode" />`
-      : `<div class="td-inspector-now-art-placeholder" data-action="open-player" title="Open Player Mode">${icons.music(34)}</div>`
+      ? `<img class="td-inspector-now-art" src="${esc(nowTrackImage)}" alt="${esc(playerState?.albumName || nowTrackTitle)}" data-inspector-toggle-expand title="${expanded ? "Return to Sidebar" : "Expand to Full Screen"}" />`
+      : `<div class="td-inspector-now-art-placeholder" data-inspector-toggle-expand title="${expanded ? "Return to Sidebar" : "Expand to Full Screen"}">${icons.music(34)}</div>`
     : "";
+  const isTrackLoved = Boolean(
+    playerLoved || (playingUri && lovedTrackSet && typeof lovedTrackSet.has === "function" && lovedTrackSet.has(playingUri))
+  );
   const nowPlayingInnerHtml = hasNowPlaying
     ? `<div class="td-inspector-now-art-wrap">${nowArtHtml}</div>
        <div class="td-inspector-now-caption">
-         <div class="td-inspector-now-title" title="${esc(nowTrackTitle)}">${esc(nowTrackTitle)}</div>
+         <div class="td-inspector-now-title-row">
+           <div class="td-inspector-now-title" title="${esc(nowTrackTitle)}">${esc(nowTrackTitle)}</div>
+           ${
+             playingUri
+               ? `<button class="td-icon-btn td-player-radio-btn" type="button" data-radio-seed="${esc(playingUri)}" title="Start Song Radio (R)" aria-label="Start radio from ${esc(nowTrackTitle)}">${icons.radio(15)}</button>`
+               : ""
+           }
+         </div>
          ${nowTrackArtist ? `<div class="td-inspector-now-artist" title="${esc(nowTrackArtist)}">${esc(nowTrackArtist)}</div>` : ""}
        </div>`
     : "";
+
+  const repeatIcon = playerState?.repeat === 2 ? icons.repeatOne(15) : icons.repeat(15);
+  const repeatActive = (playerState?.repeat || 0) > 0;
+  const vol = Math.round((playerState?.volume ?? 1) * 100);
+  const seekMax = playerState?.duration || 1000;
+  const seekVal = Math.round(playerState?.position || 0);
+  const expandedControlsHtml = `
+    <div class="td-player-scrubber">
+      ${renderCurvedSlider({ min: 0, max: seekMax, value: seekVal, action: "player-seek", ariaLabel: "Seek position" })}
+      <div class="td-player-times">
+        <span data-player-elapsed>${formatDuration(playerState?.position || 0)}</span>
+        <span data-player-duration>${formatDuration(playerState?.duration || 0)}</span>
+      </div>
+    </div>
+    <div class="td-player-transport">
+      <button class="td-icon-btn td-heart-btn${isTrackLoved ? " is-loved" : ""}" type="button" data-action="toggle-player-love" aria-pressed="${isTrackLoved}" title="${isTrackLoved ? "Remove from Loved (L)" : "Save to Loved (L)"}" aria-label="${isTrackLoved ? "Remove from Loved" : "Save to Loved"}"${!playingUri || playerLovedBusy ? " disabled" : ""}>${isTrackLoved ? icons.heartFilled(15) : icons.heart(15)}</button>
+      <button class="td-icon-btn${playerState?.isShuffled ? " is-active" : ""}" type="button" data-action="toggle-shuffle" title="Shuffle" aria-label="Shuffle">${icons.shuffle(15)}</button>
+      <button class="td-icon-btn td-transport-btn" type="button" data-action="prev" title="Previous" aria-label="Previous">${icons.prev(20)}</button>
+      <button class="td-play-circle" type="button" data-action="toggle-play" title="${playerState?.isPaused ? "Play" : "Pause"}" aria-label="${playerState?.isPaused ? "Play" : "Pause"}">${playerState?.isPaused ? icons.play(18) : icons.pause(18)}</button>
+      <button class="td-icon-btn td-transport-btn" type="button" data-action="next" title="Next" aria-label="Next">${icons.next(20)}</button>
+      <button class="td-icon-btn${repeatActive ? " is-active" : ""}" type="button" data-action="cycle-repeat" title="Repeat" aria-label="Repeat">${repeatIcon}</button>
+    </div>
+    <div class="td-player-volume td-inspector-expanded-only">
+      <span>${vol === 0 ? icons.volumeMute(15) : icons.volume(15)}</span>
+      <input
+        class="td-range"
+        type="range"
+        min="0"
+        max="100"
+        value="${vol}"
+        style="--td-range-pct:${vol}%"
+        data-action="player-volume"
+        aria-label="Volume"
+      />
+    </div>
+  `;
 
   let bodyHtml = "";
   if (loading && !data) {
@@ -1944,6 +2124,8 @@ export function buildInspectorParts({
     kind,
     isArtist,
     image,
+    expanded: Boolean(expanded),
+    isPipOpen: Boolean(isPipOpen),
     hasNowPlaying,
     nowTrackUri: hasNowPlaying ? playingUri : "",
     nowTrackImage,
@@ -1951,6 +2133,7 @@ export function buildInspectorParts({
     infoHtml,
     actionsHtml,
     nowPlayingInnerHtml,
+    expandedControlsHtml,
     bodyHtml,
   };
 }
@@ -1959,6 +2142,7 @@ export function renderInspector(params) {
   const parts = buildInspectorParts(params);
   if (!parts) return "";
   const widthNow = Math.round(Number(params.inspectorWidth) || 360);
+  const expandLabel = parts.expanded ? "Return to Sidebar" : "Expand to Full Screen";
   return `
     <div
       class="td-inspector-resizer"
@@ -1975,31 +2159,40 @@ export function renderInspector(params) {
     <div class="td-inspector-head">
       <span class="td-inspector-kind">${esc(parts.kind)}</span>
       <div class="td-inspector-head-actions">
-        <button class="td-icon-btn" type="button" data-inspector-expand="${esc(parts.uri)}" title="Open Full View" aria-label="Open Full View">${icons.expand(15)}</button>
-        <button class="td-icon-btn" type="button" data-inspector-close aria-label="Close inspector" title="Close (Esc)">${icons.close(16)}</button>
+        <button class="td-icon-btn${parts.isPipOpen ? " is-active" : ""}" type="button" data-action="toggle-pip" aria-pressed="${parts.isPipOpen}" title="${parts.isPipOpen ? "Close Floating Miniplayer" : "Pop Out Miniplayer"}" aria-label="${parts.isPipOpen ? "Close Floating Miniplayer" : "Pop Out Miniplayer"}">${icons.pip(15)}</button>
+        <button class="td-icon-btn" type="button" data-inspector-toggle-expand title="${expandLabel}" aria-label="${expandLabel}" aria-pressed="${parts.expanded}">${parts.expanded ? icons.sidebar(15) : icons.expand(15)}</button>
       </div>
     </div>
-    <div class="td-inspector-top${parts.hasNowPlaying ? " has-now-playing" : ""}">
-      <div class="td-inspector-context-bar">
-        <div class="td-inspector-hero">
-          <div class="td-inspector-art-box${parts.isArtist ? " is-round" : ""}" data-art-src="${esc(parts.image)}">${parts.artHtml}</div>
-          <div class="td-inspector-info">${parts.infoHtml}</div>
+    <div class="td-inspector-body">
+      <div class="td-inspector-top${parts.hasNowPlaying ? " has-now-playing" : ""}">
+        <div class="td-inspector-stage-inner">
+          <div class="td-inspector-context-bar">
+            <div class="td-inspector-hero">
+              <div class="td-inspector-art-box${parts.isArtist ? " is-round" : ""}" data-art-src="${esc(parts.image)}">${parts.artHtml}</div>
+              <div class="td-inspector-info">${parts.infoHtml}</div>
+            </div>
+            <div class="td-inspector-actions">${parts.actionsHtml}</div>
+          </div>
+          <div class="td-inspector-now-playing" aria-hidden="${!parts.hasNowPlaying}">
+            <div class="td-inspector-now-playing-inner" data-now-track-uri="${esc(parts.nowTrackUri)}" data-now-art-src="${esc(parts.nowTrackImage)}">${parts.nowPlayingInnerHtml}</div>
+          </div>
+          <div class="td-inspector-expanded-controls" aria-hidden="${!(parts.hasNowPlaying || parts.expanded)}">
+            ${parts.expandedControlsHtml}
+          </div>
         </div>
-        <div class="td-inspector-actions">${parts.actionsHtml}</div>
       </div>
-      <div class="td-inspector-now-playing" aria-hidden="${!parts.hasNowPlaying}">
-        <div class="td-inspector-now-playing-inner" data-now-track-uri="${esc(parts.nowTrackUri)}" data-now-art-src="${esc(parts.nowTrackImage)}">${parts.nowPlayingInnerHtml}</div>
+      <div class="td-inspector-scroll">
+        ${parts.bodyHtml}
       </div>
-    </div>
-    <div class="td-inspector-scroll">
-      ${parts.bodyHtml}
     </div>
   `;
 }
 
 // ---------- Mini-Player & Player Mode Dialog ----------
 
-export function renderMiniPlayer(st, { isLoved = false, lovedBusy = false } = {}) {
+export function renderMiniPlayer(st, { isLoved = false, lovedBusy = false, isPipOpen = false } = {}) {
+  const pipBtn = `<button class="td-icon-btn${isPipOpen ? " is-active" : ""}" type="button" data-action="toggle-pip" aria-pressed="${isPipOpen}" title="${isPipOpen ? "Close Floating Miniplayer" : "Pop Out Miniplayer"}" aria-label="${isPipOpen ? "Close Floating Miniplayer" : "Pop Out Miniplayer"}">${icons.pip(15)}</button>`;
+
   if (!st || !st.name) {
     return `<div class="td-mini-now">
         <div class="td-thumb-placeholder">${icons.music(16)}</div>
@@ -2013,7 +2206,7 @@ export function renderMiniPlayer(st, { isLoved = false, lovedBusy = false } = {}
         <button class="td-icon-btn td-transport-btn" type="button" data-action="next" aria-label="Next">${icons.next(20)}</button>
       </div>
       <div class="td-mini-right">
-        <button class="td-subtle-btn" type="button" data-action="open-player">${icons.expand(13)}<span>Player Mode</span></button>
+        ${pipBtn}
       </div>`;
   }
 
@@ -2068,7 +2261,7 @@ export function renderMiniPlayer(st, { isLoved = false, lovedBusy = false } = {}
     </div>
     <div class="td-mini-right">
       <span class="td-time-readout">${formatDuration(st.position)} / ${formatDuration(st.duration)}</span>
-      <button class="td-subtle-btn" type="button" data-action="open-player">${icons.expand(13)}<span>Player Mode</span></button>
+      ${pipBtn}
     </div>`;
 }
 
@@ -2213,6 +2406,9 @@ export function renderPlayerDialogContent(st, playerUI = {}) {
   const repeatActive = (st?.repeat || 0) > 0;
   const vol = Math.round((st?.volume ?? 1) * 100);
   const playingUri = st?.uri || "";
+  const pipSeekMax = st?.duration || 1000;
+  const pipSeekVal = Math.round(st?.position || 0);
+  const pipSeekPct = pipSeekMax > 0 ? Math.min(100, Math.max(0, (pipSeekVal / pipSeekMax) * 100)).toFixed(2) : "0";
 
   const isLoved = Boolean(playerUI.isLoved);
   const lovedBusy = Boolean(playerUI.lovedBusy);
@@ -2223,6 +2419,47 @@ export function renderPlayerDialogContent(st, playerUI = {}) {
   const tracklistContextUri = playerUI.tracklistContextUri || st?.contextUri || st?.albumUri || "";
   const tracklistKind = playerUI.tracklistKind || "queue";
 
+  const ctxUri = playerUI.contextUri || tracklistContextUri || "";
+  const ctxKind = playerUI.contextKind || tracklistKind || "";
+  const ctxTitle = playerUI.contextTitle || tracklistTitle || "";
+  const ctxSubtitle = playerUI.contextSubtitle || "";
+  const ctxImage = playerUI.contextImage || st?.contextImage || (ctxKind === "album" ? st?.image : "") || "";
+  const isCtxArtist = ctxKind === "artist";
+  const isCtxPlaying = isContextPlaying(st, ctxUri);
+  const ctxPlayLabel = isCtxPlaying ? "Pause" : "Play";
+
+  const contextBarHtml =
+    ctxTitle && ctxTitle !== "Tracklist"
+      ? `<div class="td-player-context-bar">
+          <div class="td-player-context-info-wrap">
+            ${
+              ctxImage
+                ? `<img class="td-player-context-thumb${isCtxArtist ? " is-round" : ""}" src="${esc(ctxImage)}" alt="${esc(ctxTitle)}" />`
+                : `<div class="td-player-context-thumb-placeholder${isCtxArtist ? " is-round" : ""}">${icons.music(16)}</div>`
+            }
+            <div class="td-player-context-text">
+              <div class="td-player-context-title" title="${esc(ctxTitle)}">${esc(ctxTitle)}</div>
+              ${ctxSubtitle ? `<div class="td-player-context-sub" title="${esc(ctxSubtitle)}">${esc(ctxSubtitle)}</div>` : ""}
+            </div>
+          </div>
+          ${
+            ctxUri
+              ? `<div class="td-player-context-actions">
+                  <button class="td-primary-btn td-icon-only" type="button" ${isCtxPlaying ? 'data-action="toggle-play"' : `data-play-uri="${esc(ctxUri)}"`} title="${ctxPlayLabel}" aria-label="${ctxPlayLabel}">${isCtxPlaying ? icons.pause(14) : icons.play(14)}</button>
+                  <button class="td-subtle-btn td-icon-only" type="button" data-shuffle-uri="${esc(ctxUri)}" title="Shuffle" aria-label="Shuffle">${icons.shuffle(14)}</button>
+                  ${renderSaveButton(ctxUri, ctxKind, Boolean(playerUI.isSaved), { iconOnly: true })}
+                  ${renderPinButton({ uri: ctxUri, title: ctxTitle, subtitle: ctxSubtitle, image: ctxImage, kind: ctxKind, isPinned: Boolean(playerUI.isPinned), iconOnly: true })}
+                  ${
+                    isCtxArtist || ctxKind === "album"
+                      ? `<button class="td-subtle-btn td-icon-only" type="button" data-radio-seed="${esc(ctxUri)}" title="Start Radio" aria-label="Start Radio">${icons.radio(14)}</button>`
+                      : ""
+                  }
+                </div>`
+              : ""
+          }
+        </div>`
+      : "";
+
   let sidebarBodyHtml = "";
   if (tracklistLoading && !tracklistTracks.length) {
     sidebarBodyHtml = `<div class="td-state-msg">Loading tracklist...</div>`;
@@ -2232,6 +2469,7 @@ export function renderPlayerDialogContent(st, playerUI = {}) {
     sidebarBodyHtml = `<div class="td-player-sidebar-list">${tracklistTracks
       .map((t, idx) => {
         const active = Boolean(playingUri && t.uri === playingUri);
+        const thumbUrl = t.image || (active ? artUrl : "");
         return `<div
           class="td-player-sidebar-track${active ? " is-playing" : ""}"
           data-player-sidebar-track="${esc(t.uri)}"
@@ -2239,6 +2477,7 @@ export function renderPlayerDialogContent(st, playerUI = {}) {
           data-player-sidebar-kind="${esc(tracklistKind)}"
         >
           <span class="td-player-sidebar-num">${t.index || idx + 1}</span>
+          ${renderThumb(thumbUrl, { alt: t.albumName || t.title, cls: "td-player-sidebar-thumb", iconSize: 13 })}
           <div class="td-row-primary">
             <div class="td-track-title">${esc(t.title)}</div>
             ${t.artist ? `<div class="td-track-sub">${esc(t.artist)}</div>` : ""}
@@ -2265,8 +2504,9 @@ export function renderPlayerDialogContent(st, playerUI = {}) {
         <div class="td-player-topbar-label">${contextLabel ? `Playing from ${esc(contextLabel)}` : "Player Mode"}</div>
       </div>
       <div class="td-player-topbar-actions">
+        <button class="td-icon-btn${playerUI.isPipOpen ? " is-active" : ""}" type="button" data-action="toggle-pip" aria-pressed="${Boolean(playerUI.isPipOpen)}" title="${playerUI.isPipOpen ? "Close Floating Miniplayer" : "Pop Out Miniplayer"}" aria-label="${playerUI.isPipOpen ? "Close Floating Miniplayer" : "Pop Out Miniplayer"}">${icons.pip(15)}</button>
         <button class="td-icon-btn" type="button" data-action="open-eq" title="Equalizer" aria-label="Equalizer">${icons.sliders(15)}</button>
-        <button class="td-subtle-btn" type="button" data-action="close-player">${icons.minimize(14)}<span>Hide Player</span></button>
+        <button class="td-subtle-btn" type="button" data-action="close-player" title="Hide Player" aria-label="Hide Player">${icons.minimize(14)}<span>Hide Player</span></button>
       </div>
     </div>
     <div class="td-player-layout${sidebarOpen ? " has-sidebar" : ""}">
@@ -2279,6 +2519,7 @@ export function renderPlayerDialogContent(st, playerUI = {}) {
       </aside>
       <div class="td-player-stage">
         <div class="td-player-body">
+          ${contextBarHtml}
           ${
             artUrl
               ? `<img class="td-player-art" src="${esc(artUrl)}" alt="${esc(st?.albumName || st?.name || "")}" />`
@@ -2368,6 +2609,80 @@ export function renderPlayerDialogContent(st, playerUI = {}) {
               aria-label="Volume"
             />
           </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+export function renderPipMiniPlayer(st, { isLoved = false, lovedBusy = false } = {}) {
+  const artUrl = st?.image || st?.contextImage || "";
+  const repeatIcon = st?.repeat === 2 ? icons.repeatOne(15) : icons.repeat(15);
+  const repeatActive = (st?.repeat || 0) > 0;
+  const vol = Math.round((st?.volume ?? 1) * 100);
+  const playingUri = st?.uri || "";
+  const pipSeekMax = st?.duration || 1000;
+  const pipSeekVal = Math.round(st?.position || 0);
+  const pipSeekPct = pipSeekMax > 0 ? Math.min(100, Math.max(0, (pipSeekVal / pipSeekMax) * 100)).toFixed(2) : "0";
+
+  return `
+    ${artUrl ? `<div class="td-player-ambient" style="background-image:url('${esc(artUrl)}')" aria-hidden="true"></div>` : ""}
+    <button class="td-icon-btn td-pip-corner-btn td-pip-close-btn" type="button" data-action="close-pip" title="Close Miniplayer (Esc)" aria-label="Close Miniplayer">${icons.close(14)}</button>
+    <button class="td-icon-btn td-pip-corner-btn td-pip-focus-btn" type="button" data-action="focus-main-window" title="Open Main Window" aria-label="Open Main Window">${icons.expand(13)}</button>
+    <div class="td-pip-body">
+      <div class="td-pip-hero">
+        ${
+          artUrl
+            ? `<img class="td-pip-art" src="${esc(artUrl)}" alt="${esc(st?.albumName || st?.name || "")}" />`
+            : `<div class="td-pip-art-placeholder">${icons.music(28)}</div>`
+        }
+        <div class="td-pip-meta">
+          <div class="td-pip-title-row">
+            <h1 class="td-pip-track" title="${esc(st?.name || "Nothing playing")}">${esc(st?.name || "Nothing playing")}</h1>
+            ${
+              playingUri
+                ? `<button
+                    class="td-icon-btn td-heart-btn${isLoved ? " is-loved" : ""}"
+                    type="button"
+                    data-action="toggle-player-love"
+                    aria-pressed="${Boolean(isLoved)}"
+                    aria-label="${isLoved ? "Remove from Loved" : "Save to Loved"}"
+                    title="${isLoved ? "Remove from Loved (L)" : "Save to Loved (L)"}"
+                    ${lovedBusy ? "disabled" : ""}
+                  >${isLoved ? icons.heartFilled(15) : icons.heart(15)}</button>`
+                : ""
+            }
+          </div>
+          ${st?.artistText ? `<div class="td-pip-artist" title="${esc(st.artistText)}">${esc(st.artistText)}</div>` : ""}
+        </div>
+      </div>
+      <div class="td-pip-controls-stack">
+        <div class="td-pip-scrubber">
+          ${renderCurvedSlider({ min: 0, max: pipSeekMax, value: pipSeekVal, action: "player-seek", ariaLabel: "Seek position" })}
+          <div class="td-player-times">
+            <span data-player-elapsed>${formatDuration(st?.position || 0)}</span>
+            <span data-player-duration>${formatDuration(st?.duration || 0)}</span>
+          </div>
+        </div>
+        <div class="td-pip-transport">
+          <button class="td-icon-btn td-pip-secondary-btn${st?.isShuffled ? " is-active" : ""}" type="button" data-action="toggle-shuffle" title="Shuffle" aria-label="Shuffle">${icons.shuffle(15)}</button>
+          <button class="td-icon-btn td-transport-btn" type="button" data-action="prev" title="Previous" aria-label="Previous">${icons.prev(20)}</button>
+          <button class="td-play-circle" type="button" data-action="toggle-play" title="${st?.isPaused ? "Play" : "Pause"}" aria-label="${st?.isPaused ? "Play" : "Pause"}">${st?.isPaused ? icons.play(18) : icons.pause(18)}</button>
+          <button class="td-icon-btn td-transport-btn" type="button" data-action="next" title="Next" aria-label="Next">${icons.next(20)}</button>
+          <button class="td-icon-btn td-pip-secondary-btn${repeatActive ? " is-active" : ""}" type="button" data-action="cycle-repeat" title="Repeat" aria-label="Repeat">${repeatIcon}</button>
+        </div>
+        <div class="td-pip-volume">
+          <span>${vol === 0 ? icons.volumeMute(14) : icons.volume(14)}</span>
+          <input
+            class="td-range"
+            type="range"
+            min="0"
+            max="100"
+            value="${vol}"
+            style="--td-range-pct:${vol}%"
+            data-action="player-volume"
+            aria-label="Volume"
+          />
         </div>
       </div>
     </div>

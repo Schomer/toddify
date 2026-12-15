@@ -9,7 +9,8 @@ private let spotifyAppsDir = URL(fileURLWithPath: "/Applications/Spotify.app/Con
 private let spotifySpaURL = spotifyAppsDir.appendingPathComponent("xpui.spa")
 private let spotifyUnpackedURL = spotifyAppsDir.appendingPathComponent("xpui")
 private let markerName = ".toddify-patched"
-private let orderedModules = ["icons.js", "spotify.js", "views.js", "main.js"]
+private let orderedModules = ["icons.js", "color.js", "spotify.js", "views.js", "main.js"]
+private let quickLaunchDefaultsKey = "toddify.quickLaunchSpotify"
 
 private var backupDirURL: URL {
     let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -412,6 +413,16 @@ final class InstallerModel: ObservableObject {
     @Published var statusMessage = ""
     @Published var isError = false
     @Published var showRestartSpotify = false
+    @Published var quickLaunchSpotify: Bool = {
+        if UserDefaults.standard.object(forKey: quickLaunchDefaultsKey) == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: quickLaunchDefaultsKey)
+    }() {
+        didSet {
+            UserDefaults.standard.set(quickLaunchSpotify, forKey: quickLaunchDefaultsKey)
+        }
+    }
 
     var updateAvailable: Bool {
         guard let installed = installedVersion, let remote = remoteVersion else { return false }
@@ -514,13 +525,44 @@ final class InstallerModel: ObservableObject {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var model: InstallerModel?
+    private var launchedViaURL = false
 
     func application(_ application: NSApplication, open urls: [URL]) {
         guard let url = urls.first, url.scheme == "toddify" else { return }
+        launchedViaURL = true
         NSApp.activate(ignoringOtherApps: true)
         if url.host == "update" || url.path.contains("update") {
             Task { @MainActor in
                 self.model?.installOrUpdate()
+            }
+        }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Give macOS a brief tick to deliver any toddify:// URL launch event first.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            guard let self else { return }
+            if self.launchedViaURL { return }
+            if NSEvent.modifierFlags.contains(.option) { return }
+            let quickLaunchEnabled =
+                UserDefaults.standard.object(forKey: quickLaunchDefaultsKey) == nil
+                ? true
+                : UserDefaults.standard.bool(forKey: quickLaunchDefaultsKey)
+            guard quickLaunchEnabled else { return }
+
+            let fm = FileManager.default
+            let spotifyExists = fm.fileExists(atPath: spotifyAppURL.path)
+            let markerExists = fm.fileExists(atPath: spotifyUnpackedURL.appendingPathComponent(markerName).path)
+            let spaExists = fm.fileExists(atPath: spotifySpaURL.path)
+            let isInstalled = markerExists && !spaExists
+            guard spotifyExists && isInstalled else { return }
+
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: spotifyAppURL, configuration: config) { _, _ in
+                DispatchQueue.main.async {
+                    NSApp.terminate(nil)
+                }
             }
         }
     }
@@ -548,11 +590,18 @@ struct ContentView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 12) {
-                Image(systemName: "waveform")
-                    .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 44, height: 44)
-                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                if let appIcon = NSApp.applicationIconImage {
+                    Image(nsImage: appIcon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 48, height: 48)
+                } else {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 44, height: 44)
+                        .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Toddify")
@@ -596,6 +645,16 @@ struct ContentView: View {
                 .disabled(!model.spotifyFound || model.busy)
 
                 HStack(spacing: 10) {
+                    Button("Open Spotify") {
+                        let config = NSWorkspace.OpenConfiguration()
+                        config.activates = true
+                        NSWorkspace.shared.openApplication(at: spotifyAppURL, configuration: config)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .frame(maxWidth: .infinity)
+                    .disabled(!model.spotifyFound || model.busy)
+
                     Button("Restore Original Spotify") {
                         model.restore()
                     }
@@ -612,6 +671,11 @@ struct ContentView: View {
                         .controlSize(.regular)
                     }
                 }
+
+                Toggle("Launch Spotify automatically when opening Toddify", isOn: $model.quickLaunchSpotify)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help("Hold Option while opening Toddify to show this window instead.")
             }
 
             if !model.statusMessage.isEmpty {

@@ -1,6 +1,8 @@
+import { buildArtThemeTokens, extractArtworkPalette } from "./color.js";
 import { icons } from "./icons.js";
 import { formatDuration, spotify, uriType } from "./spotify.js";
 import {
+  buildCurvedSliderGeometry,
   buildInspectorParts,
   renderBrowseHubView,
   renderBrowseView,
@@ -12,6 +14,7 @@ import {
   renderInspector,
   renderLovedView,
   renderMiniPlayer,
+  renderPipMiniPlayer,
   renderPlayerDialogContent,
   renderPlaylistPickerDialog,
   renderRecentsView,
@@ -24,6 +27,8 @@ const INSPECTOR_DEFAULT_WIDTH = 360;
 const INSPECTOR_MIN_WIDTH = 280;
 const INSPECTOR_MAX_WIDTH = 720;
 const THEME_KEY = "toddify.theme";
+const ART_COLOR_KEY = "toddify.artColor";
+const VALID_ART_COLOR_MODES = new Set(["off", "subtle", "vivid"]);
 const PINS_KEY = "toddify.pins";
 const SORT_KEY = "toddify.sort";
 const PLAYER_SIDEBAR_BREAKPOINT = 920;
@@ -86,6 +91,15 @@ function loadSavedTheme() {
     return saved === "light" ? "light" : "dark";
   } catch {
     return "dark";
+  }
+}
+
+function loadSavedArtColorMode() {
+  try {
+    const saved = localStorage.getItem(ART_COLOR_KEY);
+    return VALID_ART_COLOR_MODES.has(saved) ? saved : "subtle";
+  } catch {
+    return "subtle";
   }
 }
 
@@ -155,6 +169,10 @@ function computeEffectivePlayerSidebar(pref) {
 const appState = {
   stockMode: false,
   theme: loadSavedTheme(),
+  artColorMode: loadSavedArtColorMode(),
+  artColorImage: "",
+  artColorPalette: null,
+  artAccentRgb: null,
   viewMode: loadSavedViewMode(),
   inspectorWidth: loadSavedInspectorWidth(),
   history: [{ route: "home" }],
@@ -197,6 +215,7 @@ const appState = {
   detail: { uri: null, loading: false, error: null, data: null },
   inspector: {
     open: false,
+    expanded: false,
     autoHiddenByResize: false,
     uri: null,
     loading: false,
@@ -208,6 +227,7 @@ const appState = {
     sidebarPref: loadSavedPlayerSidebarPref(),
     sidebarOpen: computeEffectivePlayerSidebar(loadSavedPlayerSidebarPref()),
     sidebarManualNarrow: false,
+    isPipOpen: false,
     lovedUri: null,
     isLoved: false,
     lovedBusy: false,
@@ -217,6 +237,12 @@ const appState = {
     tracklistKind: "queue",
     tracklistContextUri: "",
     tracklistTracks: [],
+    contextUri: "",
+    contextKind: "",
+    contextTitle: "",
+    contextSubtitle: "",
+    contextImage: "",
+    fromInspectorUri: null,
   },
   equalizer: null,
   pinnedItems: loadSavedPins(),
@@ -268,7 +294,11 @@ let inspectorSeq = 0;
 let playerTracklistSeq = 0;
 let playerLovedSeq = 0;
 let playlistPickerSeq = 0;
+let artColorSeq = 0;
 let renderedPlayerTrackUri = null;
+let pipWindow = null;
+let pipRootEl = null;
+let renderedPipKey = null;
 
 function currentEntry() {
   return appState.history[appState.historyIndex] || { route: "home" };
@@ -319,6 +349,7 @@ function togglePin({ uri, title = "", subtitle = "", image = "", kind = "" }) {
   }
   renderViewPreservingScroll();
   if (appState.inspector.open) renderInspectorUI();
+  if (playerDialog?.open) renderPlayerDialogFull();
 }
 
 async function hydrateLovedTracks(tracks) {
@@ -417,6 +448,10 @@ async function hydrateSavedItem(uri) {
       if (appState.inspector.open && appState.inspector.uri === uri) {
         renderInspectorUI();
       }
+      if (playerDialog?.open) {
+        const playerCtx = appState.playerUI.contextUri || appState.playerUI.tracklistContextUri;
+        if (playerCtx === uri) renderPlayerDialogFull();
+      }
     }
   } catch {
     // ignore
@@ -435,12 +470,14 @@ async function toggleItemSavedByUri(uri, kindHint = "") {
   appState.savedItems.set(uri, optimistic);
   renderViewPreservingScroll();
   if (appState.inspector.open) renderInspectorUI();
+  if (playerDialog?.open) renderPlayerDialogFull();
 
   try {
     const next = Boolean(await spotify.toggleItemSaved(uri, wasSaved));
     appState.savedItems.set(uri, next);
     renderViewPreservingScroll();
     if (appState.inspector.open) renderInspectorUI();
+    if (playerDialog?.open) renderPlayerDialogFull();
     if (kind === "artist") {
       showToast(next ? "Following" : "Removed");
     } else {
@@ -690,23 +727,136 @@ function submitSaveEqPreset() {
   }
 }
 
+const ART_COLOR_VAR_NAMES = [
+  "--td-bg",
+  "--td-bg-elevated",
+  "--td-surface",
+  "--td-surface-hover",
+  "--td-surface-active",
+  "--td-text-muted",
+  "--td-text-faint",
+  "--td-border",
+  "--td-border-strong",
+  "--td-accent",
+  "--td-accent-soft",
+  "--td-accent-border",
+  "--td-accent-ink",
+  "--td-player-sidebar-bg",
+  "--td-player-ambient-inner",
+  "--td-player-ambient-mid",
+  "--td-player-ambient-outer",
+  "--td-art-glow",
+];
+
+function clearArtColorTokens() {
+  appState.artAccentRgb = null;
+  const targets = [document.documentElement, rootEl].filter(Boolean);
+  for (const el of targets) {
+    for (const name of ART_COLOR_VAR_NAMES) {
+      el.style.removeProperty(name);
+    }
+    delete el.dataset.artColor;
+  }
+  syncPipTheme();
+}
+
+function applyArtColorTokens() {
+  const mode = appState.artColorMode;
+  const tokens = buildArtThemeTokens(appState.artColorPalette, {
+    theme: appState.theme,
+    mode,
+  });
+  if (!tokens) {
+    clearArtColorTokens();
+  } else {
+    appState.artAccentRgb = tokens.accentRgb;
+    const targets = [document.documentElement, rootEl].filter(Boolean);
+    for (const el of targets) {
+      for (const [name, val] of Object.entries(tokens.vars)) {
+        el.style.setProperty(name, val);
+      }
+      el.dataset.artColor = mode;
+    }
+    syncPipTheme();
+  }
+  if (eqDialog?.open && appState.equalizer) {
+    const canvas = eqDialog.querySelector("#td-eq-canvas");
+    if (canvas) drawEqualizerCurve(canvas, appState.equalizer.filters, appState.equalizer.enabled);
+  }
+}
+
+function syncArtColorMenuUI() {
+  const mode = appState.artColorMode;
+  const btns = rootEl?.querySelectorAll("[data-art-color-mode]");
+  if (!btns) return;
+  for (const btn of btns) {
+    const active = btn.getAttribute("data-art-color-mode") === mode;
+    btn.setAttribute("aria-pressed", String(active));
+  }
+}
+
+async function syncArtColorsForImage(imageUrl) {
+  const nextUrl = typeof imageUrl === "string" ? imageUrl.trim() : "";
+  if (appState.artColorMode === "off") {
+    appState.artColorImage = nextUrl;
+    clearArtColorTokens();
+    return;
+  }
+  if (!nextUrl) {
+    appState.artColorImage = "";
+    appState.artColorPalette = null;
+    clearArtColorTokens();
+    return;
+  }
+  if (nextUrl === appState.artColorImage && appState.artColorPalette !== null) {
+    applyArtColorTokens();
+    return;
+  }
+  appState.artColorImage = nextUrl;
+  const seq = ++artColorSeq;
+  try {
+    const palette = await extractArtworkPalette(nextUrl);
+    if (seq !== artColorSeq) return;
+    appState.artColorPalette = palette;
+    applyArtColorTokens();
+  } catch {
+    if (seq !== artColorSeq) return;
+    appState.artColorPalette = null;
+    clearArtColorTokens();
+  }
+}
+
+function setArtColorMode(mode) {
+  const next = VALID_ART_COLOR_MODES.has(mode) ? mode : "subtle";
+  appState.artColorMode = next;
+  try {
+    localStorage.setItem(ART_COLOR_KEY, next);
+  } catch {
+    // ignore storage errors
+  }
+  syncArtColorMenuUI();
+  if (next === "off") {
+    clearArtColorTokens();
+  } else {
+    syncArtColorsForImage(appState.playerState?.image || "");
+  }
+}
+
 function applyTheme(theme) {
   const next = theme === "light" ? "light" : "dark";
   appState.theme = next;
   document.documentElement.dataset.toddifyTheme = next;
   if (rootEl) rootEl.dataset.theme = next;
-  const themeBtn = rootEl?.querySelector('[data-action="toggle-theme"]');
-  if (themeBtn) {
-    const toLight = next === "dark";
-    themeBtn.innerHTML = toLight ? icons.sun(15) : icons.moon(15);
-    themeBtn.title = toLight ? "Switch to light theme" : "Switch to dark theme";
-    themeBtn.setAttribute("aria-label", toLight ? "Switch to light theme" : "Switch to dark theme");
-  }
+  rootEl?.querySelectorAll("[data-theme-mode]").forEach((btn) => {
+    btn.setAttribute("aria-pressed", String(btn.getAttribute("data-theme-mode") === next));
+  });
   try {
     localStorage.setItem(THEME_KEY, next);
   } catch {
     // ignore storage errors
   }
+  applyArtColorTokens();
+  syncPipTheme();
 }
 
 function setStockMode(enabled) {
@@ -845,11 +995,11 @@ function syncSelectedCards() {
   }
 }
 
-function scrollActiveInspectorTrackIntoView(behavior = "smooth") {
+function scrollActiveInspectorTrackIntoView(behavior = "smooth", block = "nearest") {
   if (!inspectorEl || !appState.inspector.open) return;
   const activeRow = inspectorEl.querySelector(".td-inspector-track.is-playing");
   if (activeRow && typeof activeRow.scrollIntoView === "function") {
-    activeRow.scrollIntoView({ block: "nearest", behavior });
+    activeRow.scrollIntoView({ block, behavior });
   }
 }
 
@@ -915,27 +1065,171 @@ function animateInspectorFlip(elements, mutateDom) {
   }
 }
 
+function setInspectorExpanded(nextExpanded) {
+  const expanded = Boolean(nextExpanded);
+  if (!appState.inspector.open || !inspectorEl) {
+    appState.inspector.expanded = false;
+    rootEl?.classList.remove("has-expanded-inspector");
+    return;
+  }
+  if (appState.inspector.expanded === expanded) return;
+
+  const flipTargets = [
+    inspectorEl,
+    inspectorEl.querySelector(".td-inspector-context-bar"),
+    inspectorEl.querySelector(".td-inspector-now-art-wrap") ||
+      inspectorEl.querySelector(".td-inspector-art-box"),
+    inspectorEl.querySelector(".td-inspector-scroll"),
+  ];
+
+  animateInspectorFlip(flipTargets, () => {
+    appState.inspector.expanded = expanded;
+    inspectorEl.classList.toggle("is-expanded", expanded);
+    rootEl?.classList.toggle("has-expanded-inspector", expanded);
+    const toggleBtn = inspectorEl.querySelector("[data-inspector-toggle-expand]");
+    if (toggleBtn) {
+      const label = expanded ? "Return to Sidebar" : "Expand to Full Screen";
+      toggleBtn.innerHTML = expanded ? icons.sidebar(15) : icons.expand(15);
+      toggleBtn.title = label;
+      toggleBtn.setAttribute("aria-label", label);
+      toggleBtn.setAttribute("aria-pressed", String(expanded));
+    }
+    const controlsEl = inspectorEl.querySelector(".td-inspector-expanded-controls");
+    if (controlsEl) controlsEl.setAttribute("aria-hidden", String(!expanded));
+  });
+
+  // Sync full-screen track art if a different track is playing while expanded
+  renderInspectorUI({ scrollBehavior: expanded ? "instant" : null });
+  if (expanded && appState.playerState?.uri) {
+    syncPlayerLovedState(appState.playerState.uri);
+  }
+}
+
+function syncRangeFill(inputEl) {
+  if (!inputEl) return;
+  const min = Number(inputEl.min) || 0;
+  const max = Number(inputEl.max) || 100;
+  const val = Number(inputEl.value) || 0;
+  const ratio = max > min ? Math.min(1, Math.max(0, (val - min) / (max - min))) : 0;
+  inputEl.style.setProperty("--td-range-pct", `${(ratio * 100).toFixed(2)}%`);
+
+  const wrap = inputEl.closest(".td-curved-slider");
+  if (!wrap) return;
+  const svg = wrap.querySelector(".td-curved-svg");
+  if (!svg) return;
+  const w = wrap.clientWidth || 260;
+  const g = buildCurvedSliderGeometry(ratio, w, 26);
+  svg.setAttribute("viewBox", `0 0 ${g.w} ${g.h}`);
+  const track = svg.querySelector(".td-curved-track");
+  const fill = svg.querySelector(".td-curved-fill");
+  const clipRect = svg.querySelector(".td-curved-clip-rect");
+  const dot = svg.querySelector(".td-curved-dot");
+  if (track) track.setAttribute("d", g.d);
+  if (fill) fill.setAttribute("d", g.d);
+  if (clipRect) clipRect.setAttribute("width", String(g.cx));
+  if (dot) dot.setAttribute("cx", String(g.cx));
+}
+
+function syncAllCurvedSliders(container) {
+  if (!container) return;
+  for (const input of container.querySelectorAll(".td-curved-slider .td-range")) {
+    syncRangeFill(input);
+  }
+}
+
+function updateInspectorExpandedControlsInPlace() {
+  if (!inspectorEl || !appState.inspector.open) return false;
+  const st = appState.playerState;
+  const controls = inspectorEl.querySelector(".td-inspector-expanded-controls");
+  if (!controls) return false;
+
+  const elapsedEl = controls.querySelector("[data-player-elapsed]");
+  if (elapsedEl) elapsedEl.textContent = formatDuration(st?.position || 0);
+  const durEl = controls.querySelector("[data-player-duration]");
+  if (durEl) durEl.textContent = formatDuration(st?.duration || 0);
+
+  const seekEl = controls.querySelector('[data-action="player-seek"]');
+  if (seekEl && document.activeElement !== seekEl) {
+    seekEl.max = String(st?.duration || 1000);
+    seekEl.value = String(Math.round(st?.position || 0));
+    syncRangeFill(seekEl);
+  }
+
+  const volEl = controls.querySelector('[data-action="player-volume"]');
+  if (volEl && document.activeElement !== volEl) {
+    volEl.value = String(Math.round((st?.volume ?? 1) * 100));
+    syncRangeFill(volEl);
+  }
+
+  const playBtn = controls.querySelector('.td-player-transport [data-action="toggle-play"]');
+  if (playBtn) {
+    const wantPaused = Boolean(st?.isPaused);
+    const label = wantPaused ? "Play" : "Pause";
+    if (playBtn.getAttribute("aria-label") !== label) {
+      playBtn.setAttribute("aria-label", label);
+      playBtn.title = label;
+      playBtn.innerHTML = wantPaused ? icons.play(18) : icons.pause(18);
+    }
+  }
+
+  const heartBtn = controls.querySelector('[data-action="toggle-player-love"]');
+  if (heartBtn) {
+    const playingUri = st?.uri || "";
+    const loved = Boolean(
+      appState.playerUI.isLoved || (playingUri && appState.lovedTracks.has(playingUri))
+    );
+    heartBtn.classList.toggle("is-loved", loved);
+    heartBtn.setAttribute("aria-pressed", String(loved));
+    heartBtn.disabled = !playingUri || Boolean(appState.playerUI.lovedBusy);
+    const hLabel = loved ? "Remove from Loved" : "Save to Loved";
+    heartBtn.setAttribute("aria-label", hLabel);
+    heartBtn.title = `${hLabel} (L)`;
+    const nextHeartIcon = loved ? icons.heartFilled(15) : icons.heart(15);
+    if (heartBtn.innerHTML !== nextHeartIcon) heartBtn.innerHTML = nextHeartIcon;
+  }
+
+  const shufBtn = controls.querySelector('[data-action="toggle-shuffle"]');
+  if (shufBtn) shufBtn.classList.toggle("is-active", Boolean(st?.isShuffled));
+  const repBtn = controls.querySelector('[data-action="cycle-repeat"]');
+  if (repBtn) {
+    const rep = st?.repeat || 0;
+    repBtn.classList.toggle("is-active", rep > 0);
+    const nextIcon = rep === 2 ? icons.repeatOne(15) : icons.repeat(15);
+    if (repBtn.innerHTML !== nextIcon) repBtn.innerHTML = nextIcon;
+  }
+  return true;
+}
+
 function renderInspectorUI({ scrollBehavior = null } = {}) {
   if (!inspectorEl || !workspaceEl) return;
   const open = appState.inspector.open && Boolean(appState.inspector.uri);
+  const expanded = open && Boolean(appState.inspector.expanded);
   const prevScrollEl = inspectorEl.querySelector(".td-inspector-scroll");
   const prevScrollTop = prevScrollEl ? prevScrollEl.scrollTop : null;
 
   workspaceEl.classList.toggle("has-inspector", open);
   inspectorEl.classList.toggle("is-open", open);
+  inspectorEl.classList.toggle("is-expanded", expanded);
+  rootEl?.classList.toggle("has-expanded-inspector", expanded);
   inspectorEl.hidden = !open;
   if (!open) {
     inspectorEl.innerHTML = "";
     delete inspectorEl.dataset.uri;
+    rootEl?.classList.remove("has-sidebar-player");
     syncSelectedCards();
+  requestAnimationFrame(() => syncAllCurvedSliders(inspectorEl));
     return;
   }
 
   const params = {
     ...appState.inspector,
+    expanded,
     inspectorWidth: appState.inspectorWidth,
     playerState: appState.playerState,
     lovedTrackSet: appState.lovedTracks,
+    playerLoved: appState.playerUI.isLoved,
+    playerLovedBusy: appState.playerUI.lovedBusy,
+    isPipOpen: appState.playerUI.isPipOpen,
     isSaved: Boolean(appState.savedItems.get(appState.inspector.uri)),
     isPinned: isPinned(appState.inspector.uri),
     pinnedUris: getPinnedUriSet(),
@@ -948,17 +1242,39 @@ function renderInspectorUI({ scrollBehavior = null } = {}) {
   if (!canUpdateInPlace) {
     inspectorEl.innerHTML = renderInspector(params);
     inspectorEl.dataset.uri = appState.inspector.uri;
+    const mountedTop = inspectorEl.querySelector(".td-inspector-top");
+    rootEl?.classList.toggle(
+      "has-sidebar-player",
+      Boolean(expanded || mountedTop?.classList.contains("has-now-playing"))
+    );
   } else {
     const parts = buildInspectorParts(params);
     if (parts) {
+      rootEl?.classList.toggle("has-sidebar-player", Boolean(expanded || parts.hasNowPlaying));
       const kindEl = inspectorEl.querySelector(".td-inspector-kind");
       if (kindEl && kindEl.textContent !== parts.kind) kindEl.textContent = parts.kind;
+
+      const pipBtn = inspectorEl.querySelector('.td-inspector-head-actions [data-action="toggle-pip"]');
+      if (pipBtn) {
+        pipBtn.classList.toggle("is-active", Boolean(parts.isPipOpen));
+        pipBtn.setAttribute("aria-pressed", String(Boolean(parts.isPipOpen)));
+      }
+
+      const toggleBtn = inspectorEl.querySelector("[data-inspector-toggle-expand]");
+      if (toggleBtn) {
+        const label = expanded ? "Return to Sidebar" : "Expand to Full Screen";
+        toggleBtn.innerHTML = expanded ? icons.sidebar(15) : icons.expand(15);
+        toggleBtn.title = label;
+        toggleBtn.setAttribute("aria-label", label);
+        toggleBtn.setAttribute("aria-pressed", String(expanded));
+      }
 
       const artBoxEl = existingTop.querySelector(".td-inspector-art-box");
       const infoEl = existingTop.querySelector(".td-inspector-info");
       const actionsEl = existingTop.querySelector(".td-inspector-actions");
       const nowWrapEl = existingTop.querySelector(".td-inspector-now-playing");
       const nowInnerEl = existingTop.querySelector(".td-inspector-now-playing-inner");
+      const controlsEl = existingTop.querySelector(".td-inspector-expanded-controls");
       const scrollEl = inspectorEl.querySelector(".td-inspector-scroll");
 
       if (artBoxEl) {
@@ -970,6 +1286,12 @@ function renderInspectorUI({ scrollBehavior = null } = {}) {
       }
       if (infoEl) infoEl.innerHTML = parts.infoHtml;
       if (actionsEl) actionsEl.innerHTML = parts.actionsHtml;
+      if (controlsEl) {
+        controlsEl.setAttribute("aria-hidden", String(!(expanded || parts.hasNowPlaying)));
+        if (!updateInspectorExpandedControlsInPlace()) {
+          controlsEl.innerHTML = parts.expandedControlsHtml;
+        }
+      }
 
       const wasNowPlaying = existingTop.classList.contains("has-now-playing");
       const prevNowTrackUri = nowInnerEl?.getAttribute("data-now-track-uri") || "";
@@ -980,7 +1302,16 @@ function renderInspectorUI({ scrollBehavior = null } = {}) {
         if (nowWrapEl) nowWrapEl.setAttribute("aria-hidden", String(!parts.hasNowPlaying));
         if (nowInnerEl) {
           if (parts.hasNowPlaying) {
-            if (prevNowTrackUri !== parts.nowTrackUri || prevNowArtSrc !== parts.nowTrackImage || !wasNowPlaying) {
+            const heartBtn = nowInnerEl.querySelector(".td-heart-btn");
+            const heartChanged =
+              Boolean(heartBtn) &&
+              heartBtn.getAttribute("aria-pressed") !== String(Boolean(appState.playerUI.isLoved));
+            if (
+              prevNowTrackUri !== parts.nowTrackUri ||
+              prevNowArtSrc !== parts.nowTrackImage ||
+              !wasNowPlaying ||
+              heartChanged
+            ) {
               nowInnerEl.setAttribute("data-now-track-uri", parts.nowTrackUri);
               nowInnerEl.setAttribute("data-now-art-src", parts.nowTrackImage);
               nowInnerEl.innerHTML = parts.nowPlayingInnerHtml;
@@ -1008,9 +1339,12 @@ function renderInspectorUI({ scrollBehavior = null } = {}) {
   }
 
   syncSelectedCards();
+  requestAnimationFrame(() => syncAllCurvedSliders(inspectorEl));
 
   if (scrollBehavior) {
-    requestAnimationFrame(() => scrollActiveInspectorTrackIntoView(scrollBehavior));
+    requestAnimationFrame(() =>
+      scrollActiveInspectorTrackIntoView(scrollBehavior, scrollBehavior === "instant" ? "center" : "nearest")
+    );
   } else if (prevScrollTop !== null) {
     const nextScrollEl = inspectorEl.querySelector(".td-inspector-scroll");
     if (nextScrollEl) nextScrollEl.scrollTop = prevScrollTop;
@@ -1044,6 +1378,7 @@ async function openInspector(uri, preview = null) {
 
   appState.inspector = {
     open: true,
+    expanded: Boolean(appState.inspector.expanded),
     autoHiddenByResize: false,
     uri,
     loading: !existingData,
@@ -1052,6 +1387,7 @@ async function openInspector(uri, preview = null) {
     data: existingData,
   };
   renderInspectorUI({ scrollBehavior: existingData ? "instant" : null });
+  renderPlayerUI();
   hydrateSavedItem(uri);
 
   if (existingData) {
@@ -1079,6 +1415,89 @@ async function openInspector(uri, preview = null) {
     };
   }
   renderInspectorUI({ scrollBehavior: "instant" });
+  renderPlayerUI();
+}
+
+function getPlayingSidebarTarget(st = appState.playerState) {
+  if (!st) return null;
+  const ctxUri = st.contextUri || "";
+  const ctxKind = uriType(ctxUri);
+  if (ctxUri && (ctxKind === "playlist" || ctxKind === "album" || ctxKind === "artist" || ctxKind === "radio")) {
+    return {
+      uri: ctxUri,
+      preview: {
+        title: st.contextName || (ctxUri.includes(":collection") ? "Liked Songs" : ""),
+        subtitle: ctxKind === "album" ? st.artistText || "" : "",
+        image: st.contextImage || st.image || "",
+        kind: ctxKind,
+      },
+    };
+  }
+  if (st.albumUri) {
+    return {
+      uri: st.albumUri,
+      preview: {
+        title: st.albumName || "",
+        subtitle: st.artistText || "",
+        image: st.image || "",
+        kind: "album",
+      },
+    };
+  }
+  if (st.artistUri) {
+    return {
+      uri: st.artistUri,
+      preview: {
+        title: st.artistText || "",
+        subtitle: "",
+        image: st.image || "",
+        kind: "artist",
+      },
+    };
+  }
+  return null;
+}
+
+function isSidebarShowingPlayingContext() {
+  if (!appState.inspector.open || !appState.inspector.uri) return false;
+  const target = getPlayingSidebarTarget();
+  if (!target) return false;
+  if (appState.inspector.uri === target.uri) return true;
+  if (target.uri.includes(":collection") && appState.inspector.uri.includes(":collection")) return true;
+  return false;
+}
+
+function syncPlayingSidebarButtons() {
+  if (!mainEl) return;
+  const btns = mainEl.querySelectorAll('[data-action="toggle-playing-sidebar"]');
+  if (!btns.length) return;
+  const st = appState.playerState;
+  const hasSource = Boolean(getPlayingSidebarTarget(st));
+  const isActive = isSidebarShowingPlayingContext();
+  const title = isActive
+    ? "Hide Playing List Sidebar"
+    : st?.contextName
+      ? `Show in Sidebar — ${st.contextName}`
+      : st?.albumName
+        ? `Show in Sidebar — ${st.albumName}`
+        : "Show Playing Track in Sidebar";
+  for (const btn of btns) {
+    btn.classList.toggle("is-active", isActive);
+    btn.setAttribute("aria-pressed", String(isActive));
+    btn.disabled = !hasSource;
+    btn.title = title;
+    btn.setAttribute("aria-label", title);
+  }
+}
+
+function togglePlayingSidebar() {
+  const target = getPlayingSidebarTarget();
+  if (!target) return;
+  if (isSidebarShowingPlayingContext()) {
+    closeInspector();
+    return;
+  }
+  openInspector(target.uri, target.preview);
 }
 
 function closeInspector() {
@@ -1086,6 +1505,7 @@ function closeInspector() {
   inspectorSeq++;
   appState.inspector = {
     open: false,
+    expanded: false,
     autoHiddenByResize: false,
     uri: null,
     loading: false,
@@ -1094,6 +1514,7 @@ function closeInspector() {
     data: null,
   };
   renderInspectorUI();
+  renderPlayerUI();
 }
 
 function readPreviewFromEl(el) {
@@ -1647,7 +2068,12 @@ function renderPlayerDialogFull({ scrollBehavior = null } = {}) {
   const prevScrollTop = prevScrollEl ? prevScrollEl.scrollTop : null;
 
   renderedPlayerTrackUri = appState.playerState?.uri || null;
-  playerDialog.innerHTML = renderPlayerDialogContent(appState.playerState, appState.playerUI);
+  const ctxUri = appState.playerUI.contextUri || appState.playerUI.tracklistContextUri || "";
+  playerDialog.innerHTML = renderPlayerDialogContent(appState.playerState, {
+    ...appState.playerUI,
+    isSaved: Boolean(ctxUri && appState.savedItems.get(ctxUri)),
+    isPinned: isPinned(ctxUri),
+  });
 
   if (scrollBehavior) {
     requestAnimationFrame(() => scrollActivePlayerTrackIntoView(scrollBehavior));
@@ -1679,9 +2105,11 @@ function drawEqualizerCurve(canvas, filters, enabled) {
   const gridColor = isLight ? "rgba(16, 22, 34, 0.09)" : "rgba(255, 255, 255, 0.08)";
   const zeroColor = isLight ? "rgba(16, 22, 34, 0.18)" : "rgba(255, 255, 255, 0.16)";
   const accent = enabled
-    ? isLight
-      ? [20, 150, 68]
-      : [29, 185, 84]
+    ? Array.isArray(appState.artAccentRgb)
+      ? appState.artAccentRgb
+      : isLight
+        ? [20, 150, 68]
+        : [29, 185, 84]
     : isLight
       ? [125, 134, 148]
       : [152, 160, 171];
@@ -1790,12 +2218,303 @@ function closeEqualizerDialog() {
   eqDialog.close();
 }
 
+function syncPipTheme() {
+  if (!pipWindow || pipWindow.closed) return;
+  const pipHtml = pipWindow.document?.documentElement;
+  if (!pipHtml) return;
+  pipHtml.dataset.toddifyTheme = appState.theme;
+  const artColor = document.documentElement.dataset.artColor;
+  if (artColor) pipHtml.dataset.artColor = artColor;
+  else delete pipHtml.dataset.artColor;
+
+  const mainStyle = document.documentElement.style;
+  const activeProps = new Set();
+  for (let i = 0; i < mainStyle.length; i++) {
+    const prop = mainStyle[i];
+    if (prop && prop.startsWith("--td-")) {
+      activeProps.add(prop);
+      pipHtml.style.setProperty(prop, mainStyle.getPropertyValue(prop));
+    }
+  }
+  const toRemove = [];
+  for (let i = 0; i < pipHtml.style.length; i++) {
+    const prop = pipHtml.style[i];
+    if (prop && prop.startsWith("--td-") && !activeProps.has(prop)) {
+      toRemove.push(prop);
+    }
+  }
+  for (const prop of toRemove) {
+    pipHtml.style.removeProperty(prop);
+  }
+}
+
+function pipRenderKey(st) {
+  return [
+    st?.uri || "",
+    st?.image || "",
+    st?.isPaused ? "1" : "0",
+    st?.isShuffled ? "1" : "0",
+    st?.repeat || 0,
+    appState.playerUI.isLoved ? "1" : "0",
+    appState.playerUI.lovedBusy ? "1" : "0",
+  ].join("|");
+}
+
+function updatePipProgressInPlace() {
+  if (!pipWindow || pipWindow.closed || !pipRootEl) return false;
+  const st = appState.playerState;
+  const seek = pipRootEl.querySelector('[data-action="player-seek"]');
+  if (!seek) return false;
+  const dur = st?.duration || 1000;
+  const pos = Math.round(st?.position || 0);
+  if (pipWindow.document.activeElement !== seek) {
+    seek.max = String(dur);
+    seek.value = String(pos);
+    syncRangeFill(seek);
+  }
+  const elEl = pipRootEl.querySelector("[data-player-elapsed]");
+  const durEl = pipRootEl.querySelector("[data-player-duration]");
+  if (elEl) elEl.textContent = formatDuration(pos);
+  if (durEl) durEl.textContent = formatDuration(st?.duration || 0);
+
+  const volSlider = pipRootEl.querySelector('[data-action="player-volume"]');
+  if (volSlider && pipWindow.document.activeElement !== volSlider) {
+    volSlider.value = String(Math.round((st?.volume ?? 1) * 100));
+    syncRangeFill(volSlider);
+  }
+  return true;
+}
+
+function renderPipUI({ forceFull = false } = {}) {
+  if (!pipWindow || pipWindow.closed || !pipRootEl) return;
+  const nextKey = pipRenderKey(appState.playerState);
+  if (forceFull || nextKey !== renderedPipKey) {
+    renderedPipKey = nextKey;
+    pipRootEl.innerHTML = renderPipMiniPlayer(appState.playerState, {
+      isLoved: appState.playerUI.isLoved,
+      lovedBusy: appState.playerUI.lovedBusy,
+    });
+    if (appState.playerState?.name) {
+      pipWindow.document.title = `${appState.playerState.name} — Toddify`;
+    } else {
+      pipWindow.document.title = "Toddify Miniplayer";
+    }
+    syncPipTheme();
+    (pipWindow.requestAnimationFrame || requestAnimationFrame)(() => syncAllCurvedSliders(pipRootEl));
+    return;
+  }
+  if (!updatePipProgressInPlace()) {
+    renderedPipKey = nextKey;
+    pipRootEl.innerHTML = renderPipMiniPlayer(appState.playerState, {
+      isLoved: appState.playerUI.isLoved,
+      lovedBusy: appState.playerUI.lovedBusy,
+    });
+  }
+}
+
+function closePipMiniPlayer() {
+  const win = pipWindow;
+  pipWindow = null;
+  pipRootEl = null;
+  renderedPipKey = null;
+  appState.playerUI.isPipOpen = false;
+  if (win && !win.closed) {
+    try {
+      win.close();
+    } catch {
+      // ignore
+    }
+  }
+  renderPlayerUI({ forceFull: Boolean(playerDialog?.open) });
+}
+
+async function openPipMiniPlayer() {
+  if (pipWindow && !pipWindow.closed) {
+    try {
+      pipWindow.focus();
+    } catch {
+      // ignore
+    }
+    return;
+  }
+
+  let win = null;
+  if (window.documentPictureInPicture && typeof window.documentPictureInPicture.requestWindow === "function") {
+    try {
+      win = await window.documentPictureInPicture.requestWindow({ width: 320, height: 380 });
+    } catch {
+      win = null;
+    }
+  }
+  if (!win) {
+    win = window.open("", "toddify-miniplayer", "popup,width=320,height=380,resizable=yes");
+  }
+  if (!win) {
+    showToast("Could not open floating miniplayer window", { isError: true });
+    return;
+  }
+
+  pipWindow = win;
+  appState.playerUI.isPipOpen = true;
+  renderedPipKey = null;
+
+  const doc = win.document;
+  doc.title = appState.playerState?.name ? `${appState.playerState.name} — Toddify` : "Toddify Miniplayer";
+  doc.documentElement.className = "td-pip-html";
+  doc.body.className = "td-pip-page";
+  doc.head.innerHTML = "";
+  doc.body.innerHTML = "";
+
+  const cssLink = document.querySelector('link[rel="stylesheet"][href*="toddify.css"]');
+  const linkEl = doc.createElement("link");
+  linkEl.rel = "stylesheet";
+  linkEl.href = cssLink ? cssLink.href : "/toddify.css";
+  doc.head.appendChild(linkEl);
+
+  pipRootEl = doc.createElement("div");
+  pipRootEl.className = "td-pip-root";
+  doc.body.appendChild(pipRootEl);
+
+  syncPipTheme();
+  renderPipUI({ forceFull: true });
+
+  doc.addEventListener("click", (ev) => {
+    const rawTarget = ev.target;
+    const target = rawTarget && rawTarget.nodeType === 1 ? rawTarget : rawTarget?.parentElement;
+    if (!target || typeof target.closest !== "function") return;
+    const actionEl = target.closest("[data-action]");
+    if (!actionEl) return;
+    const action = actionEl.getAttribute("data-action");
+    switch (action) {
+      case "toggle-play":
+        spotify.togglePlay().catch(() => {});
+        break;
+      case "prev":
+        spotify.prev().catch(() => {});
+        break;
+      case "next":
+        spotify.next().catch(() => {});
+        break;
+      case "toggle-shuffle":
+        spotify.setShuffle(!appState.playerState?.isShuffled).catch(() => {});
+        break;
+      case "cycle-repeat":
+        spotify.cycleRepeat().catch(() => {});
+        break;
+      case "toggle-player-love":
+        toggleCurrentTrackLoved();
+        break;
+      case "close-pip":
+        closePipMiniPlayer();
+        break;
+      case "focus-main-window":
+        try {
+          spotify.focusMainWindow();
+          win.opener?.focus?.();
+          const a = doc.createElement("a");
+          a.href = "spotify:";
+          a.style.display = "none";
+          doc.body.appendChild(a);
+          a.click();
+          a.remove();
+        } catch {
+          // ignore
+        }
+        setTimeout(() => closePipMiniPlayer(), 120);
+        break;
+      default:
+        break;
+    }
+  });
+
+  doc.addEventListener("input", (ev) => {
+    const target = ev.target;
+    if (!(target instanceof win.HTMLInputElement)) return;
+    const action = target.getAttribute("data-action");
+    if (action === "player-seek") {
+      syncRangeFill(target);
+      const ms = Number(target.value);
+      const elEl = pipRootEl?.querySelector("[data-player-elapsed]");
+      if (elEl) elEl.textContent = formatDuration(ms);
+      spotify.seek(ms).catch(() => {});
+    } else if (action === "player-volume") {
+      syncRangeFill(target);
+      spotify.setVolume(Number(target.value) / 100).catch(() => {});
+    }
+  });
+
+  doc.addEventListener("keydown", (ev) => {
+    if (ev.target instanceof win.HTMLInputElement && ev.target.type === "range") {
+      if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") return;
+    }
+    if (ev.code === "Space") {
+      ev.preventDefault();
+      spotify.togglePlay().catch(() => {});
+    } else if (ev.key === "l" || ev.key === "L") {
+      ev.preventDefault();
+      toggleCurrentTrackLoved();
+    } else if (ev.key === "Escape") {
+      closePipMiniPlayer();
+    }
+  });
+
+  win.addEventListener("resize", () => {
+    syncAllCurvedSliders(pipRootEl);
+  });
+
+  win.addEventListener(
+    "pagehide",
+    () => {
+      if (pipWindow === win) {
+        pipWindow = null;
+        pipRootEl = null;
+        renderedPipKey = null;
+        appState.playerUI.isPipOpen = false;
+        renderPlayerUI({ forceFull: Boolean(playerDialog?.open) });
+      }
+    },
+    { once: true }
+  );
+
+  renderPlayerUI({ forceFull: Boolean(playerDialog?.open) });
+}
+
+function togglePipMiniPlayer() {
+  if (pipWindow && !pipWindow.closed) {
+    closePipMiniPlayer();
+  } else {
+    openPipMiniPlayer();
+  }
+}
+
 function renderPlayerUI({ forceFull = false, scrollBehavior = null } = {}) {
   if (miniEl) {
     miniEl.innerHTML = renderMiniPlayer(appState.playerState, {
       isLoved: appState.playerUI.isLoved,
       lovedBusy: appState.playerUI.lovedBusy,
+      isPipOpen: appState.playerUI.isPipOpen,
     });
+  }
+  syncPlayingSidebarButtons();
+  renderPipUI({ forceFull });
+  const pipOpen = Boolean(appState.playerUI.isPipOpen);
+  const pipLabel = pipOpen ? "Close Floating Miniplayer" : "Pop Out Miniplayer";
+  const topbarPipBtn = rootEl?.querySelector('.td-topbar-right [data-action="toggle-pip"]');
+  if (topbarPipBtn) {
+    topbarPipBtn.classList.toggle("is-active", pipOpen);
+    topbarPipBtn.setAttribute("aria-pressed", String(pipOpen));
+    topbarPipBtn.title = pipLabel;
+    topbarPipBtn.setAttribute("aria-label", pipLabel);
+  }
+  if (appState.inspector.open) {
+    updateInspectorExpandedControlsInPlace();
+    const pipBtn = inspectorEl?.querySelector('.td-inspector-head-actions [data-action="toggle-pip"]');
+    if (pipBtn) {
+      pipBtn.classList.toggle("is-active", pipOpen);
+      pipBtn.setAttribute("aria-pressed", String(pipOpen));
+      pipBtn.title = pipLabel;
+      pipBtn.setAttribute("aria-label", pipLabel);
+    }
   }
   if (!playerDialog || !playerDialog.open) return;
 
@@ -1838,6 +2557,7 @@ async function syncPlayerLovedState(trackUri) {
 
 async function syncPlayerTracklist(st, force = false) {
   if (!st) return;
+  if (!force && appState.playerUI.fromInspectorUri) return;
   const key = `${st.contextUri || ""}|${st.albumUri || ""}|${st.contextUri ? "" : st.uri || ""}`;
   if (!force && appState.playerUI.tracklistKey === key && appState.playerUI.tracklistTracks.length) {
     return;
@@ -1853,6 +2573,12 @@ async function syncPlayerTracklist(st, force = false) {
     appState.playerUI.tracklistKind = res?.kind || "queue";
     appState.playerUI.tracklistContextUri = res?.uri || st.contextUri || st.albumUri || "";
     appState.playerUI.tracklistTracks = res?.tracks || [];
+    appState.playerUI.contextUri = appState.playerUI.tracklistContextUri;
+    appState.playerUI.contextKind = appState.playerUI.tracklistKind;
+    appState.playerUI.contextTitle = appState.playerUI.tracklistTitle;
+    appState.playerUI.contextSubtitle = res?.subtitle || "";
+    appState.playerUI.contextImage = res?.image || st.contextImage || "";
+    if (appState.playerUI.contextUri) hydrateSavedItem(appState.playerUI.contextUri);
   } catch {
     if (seq !== playerTracklistSeq) return;
     appState.playerUI.tracklistTracks = [];
@@ -1959,24 +2685,32 @@ async function toggleCurrentTrackLoved() {
   }
 }
 
-function openPlayerMode() {
-  if (!playerDialog || playerDialog.open) return;
-  appState.playerUI.sidebarManualNarrow = false;
-  appState.playerUI.sidebarOpen = computeEffectivePlayerSidebar(appState.playerUI.sidebarPref);
-  renderPlayerDialogFull({ scrollBehavior: "instant" });
-  playerDialog.showModal();
-  if (appState.playerState?.uri) {
-    syncPlayerLovedState(appState.playerState.uri);
+async function openPlayerMode() {
+  if (appState.inspector.open && appState.inspector.uri) {
+    setInspectorExpanded(true);
+    return;
   }
-  if (appState.playerState) {
-    syncPlayerTracklist(appState.playerState, false);
+  const st = appState.playerState;
+  const ctxUri = st?.contextUri || st?.albumUri || st?.artistUri || "";
+  if (ctxUri) {
+    await openInspector(ctxUri, {
+      title: st?.contextName || st?.albumName || st?.name || "",
+      subtitle: st?.artistText || "",
+      image: st?.contextImage || st?.image || "",
+      kind: uriType(ctxUri),
+    });
+    setInspectorExpanded(true);
   }
-  requestAnimationFrame(() => scrollActivePlayerTrackIntoView("instant"));
 }
 
 function closePlayerMode() {
-  if (!playerDialog || !playerDialog.open) return;
-  playerDialog.close();
+  if (appState.inspector.open && appState.inspector.expanded) {
+    setInspectorExpanded(false);
+  }
+  appState.playerUI.fromInspectorUri = null;
+  if (playerDialog && playerDialog.open) {
+    playerDialog.close();
+  }
 }
 
 function playLovedTracks({ trackUri = null, shuffle = false } = {}) {
@@ -2028,12 +2762,29 @@ function buildShell() {
       </div>
       <div class="td-topbar-right">
         <button class="td-update-btn" id="td-update-btn" type="button" data-action="trigger-update" hidden>${icons.refresh(13)}<span>Update</span></button>
-        <button class="td-icon-btn" type="button" data-action="open-eq" title="Equalizer" aria-label="Equalizer">${icons.sliders(15)}</button>
-        <button class="td-icon-btn" type="button" data-action="toggle-theme" title="Switch to light theme" aria-label="Switch to light theme">${icons.sun(15)}</button>
-        <button class="td-icon-btn" type="button" data-action="refresh" title="Refresh (also loads updates)" aria-label="Refresh">${icons.refresh(15)}</button>
+        <button class="td-icon-btn" type="button" data-action="toggle-pip" aria-pressed="false" title="Pop Out Miniplayer" aria-label="Pop Out Miniplayer">${icons.pip(15)}</button>
         <button class="td-icon-btn td-topbar-kebab-btn" type="button" popovertarget="td-topbar-menu" title="More options" aria-label="More options">${icons.kebab(15)}</button>
         <div id="td-topbar-menu" popover="auto" class="td-topbar-menu">
-          <button class="td-context-item" type="button" data-action="reload-app" title="Reload Toddify (Cmd+R)">${icons.refresh(14)}<span>Reload Toddify</span></button>
+          <div class="td-topbar-menu-section" role="group" aria-label="Theme">
+            <div class="td-topbar-menu-label">${icons.sun(13)}<span>Theme</span></div>
+            <div class="td-art-color-seg td-theme-seg">
+              <button class="td-art-color-opt" type="button" data-theme-mode="dark" aria-pressed="false">${icons.moon(12)}<span>Dark</span></button>
+              <button class="td-art-color-opt" type="button" data-theme-mode="light" aria-pressed="false">${icons.sun(12)}<span>Light</span></button>
+            </div>
+          </div>
+          <div class="td-topbar-menu-section" role="group" aria-label="Album art colors">
+            <div class="td-topbar-menu-label">${icons.palette(13)}<span>Album Colors</span></div>
+            <div class="td-art-color-seg">
+              <button class="td-art-color-opt" type="button" data-art-color-mode="off" aria-pressed="false">Off</button>
+              <button class="td-art-color-opt" type="button" data-art-color-mode="subtle" aria-pressed="false">Subtle</button>
+              <button class="td-art-color-opt" type="button" data-art-color-mode="vivid" aria-pressed="false">Vivid</button>
+            </div>
+          </div>
+          <div class="td-context-sep"></div>
+          <button class="td-context-item" type="button" data-action="open-eq" title="Equalizer">${icons.sliders(14)}<span>Equalizer</span></button>
+          <div class="td-context-sep"></div>
+          <button class="td-context-item" type="button" data-action="refresh" title="Refresh current view (also loads updates)">${icons.refresh(14)}<span>Refresh</span></button>
+          <button class="td-context-item" type="button" data-action="reload-app" title="Reload Toddify">${icons.refresh(14)}<span>Reload Toddify</span></button>
           <button class="td-context-item" type="button" data-action="stock-ui" title="Switch to stock Spotify UI (Cmd+Shift+T)">${icons.layers(14)}<span>Stock UI</span></button>
         </div>
       </div>
@@ -2071,6 +2822,7 @@ function buildShell() {
   });
 
   applyTheme(appState.theme);
+  syncArtColorMenuUI();
   applyInspectorWidth(appState.inspectorWidth);
   setStockMode(false);
   bindEvents();
@@ -2412,6 +3164,10 @@ function bindEvents() {
       closeInspector();
       return;
     }
+    if (target.closest("[data-inspector-toggle-expand]")) {
+      setInspectorExpanded(!appState.inspector.expanded);
+      return;
+    }
     const expandBtn = target.closest("[data-inspector-expand]");
     if (expandBtn) {
       const uri = expandBtn.getAttribute("data-inspector-expand");
@@ -2613,6 +3369,21 @@ function bindEvents() {
       return;
     }
 
+    // 13b. Theme & album art color mode selectors inside kebab menu (keep menu open for live comparison)
+    const themeModeBtn = target.closest("[data-theme-mode]");
+    if (themeModeBtn) {
+      ev.stopPropagation();
+      applyTheme(themeModeBtn.getAttribute("data-theme-mode"));
+      return;
+    }
+
+    const artColorBtn = target.closest("[data-art-color-mode]");
+    if (artColorBtn) {
+      ev.stopPropagation();
+      setArtColorMode(artColorBtn.getAttribute("data-art-color-mode"));
+      return;
+    }
+
     // 14. Shell & Player actions
     const actionEl = target.closest("[data-action]");
     if (actionEl) {
@@ -2625,6 +3396,7 @@ function bindEvents() {
           goForward();
           break;
         case "refresh":
+          rootEl?.querySelector("#td-topbar-menu")?.hidePopover?.();
           handleRefreshAction();
           break;
         case "trigger-update":
@@ -2651,10 +3423,17 @@ function bindEvents() {
         case "toggle-player-sidebar":
           togglePlayerSidebar();
           break;
+        case "toggle-pip":
+          togglePipMiniPlayer();
+          break;
+        case "toggle-playing-sidebar":
+          togglePlayingSidebar();
+          break;
         case "toggle-player-love":
           toggleCurrentTrackLoved();
           break;
         case "open-eq":
+          rootEl?.querySelector("#td-topbar-menu")?.hidePopover?.();
           openEqualizerDialog();
           break;
         case "close-eq":
@@ -2739,6 +3518,7 @@ function bindEvents() {
       return;
     }
     if (target.getAttribute("data-action") === "player-volume") {
+      syncRangeFill(target);
       spotify.setVolume(Number(target.value) / 100).catch(() => {});
       return;
     }
@@ -2816,6 +3596,9 @@ function bindEvents() {
       return;
     }
     if (target.getAttribute("data-action") === "player-seek") {
+      syncRangeFill(target);
+      const elapsedEl = target.closest(".td-player-scrubber")?.querySelector("[data-player-elapsed]");
+      if (elapsedEl) elapsedEl.textContent = formatDuration(Number(target.value));
       spotify.seek(Number(target.value)).catch(() => {});
     }
   });
@@ -2880,6 +3663,7 @@ function bindEvents() {
   window.addEventListener("resize", () => {
     closeContextMenu();
     syncSidebarsForViewport();
+    syncAllCurvedSliders(inspectorEl);
   });
 
   window.addEventListener("keydown", (ev) => {
@@ -2928,7 +3712,11 @@ function bindEvents() {
       }
       if (appState.inspector.open) {
         ev.preventDefault();
-        closeInspector();
+        if (appState.inspector.expanded) {
+          setInspectorExpanded(false);
+        } else {
+          closeInspector();
+        }
         return;
       }
       if (appState.scopeQuery) {
@@ -3026,7 +3814,12 @@ async function boot() {
     const prevUri = appState.playerState?.uri;
     const prevCtx = appState.playerState?.contextUri;
     const prevPaused = appState.playerState?.isPaused;
+    const prevShuffled = appState.playerState?.isShuffled;
+    const prevImage = appState.playerState?.image;
     appState.playerState = st;
+    if (prevImage !== st?.image) {
+      syncArtColorsForImage(st?.image || "");
+    }
     if (prevUri !== st?.uri) {
       syncPlayerLovedState(st?.uri || null);
     }
@@ -3034,7 +3827,12 @@ async function boot() {
       syncPlayerTracklist(st, false);
     }
     renderPlayerUI();
-    if (prevUri !== st?.uri || prevCtx !== st?.contextUri || prevPaused !== st?.isPaused) {
+    if (
+      prevUri !== st?.uri ||
+      prevCtx !== st?.contextUri ||
+      prevPaused !== st?.isPaused ||
+      prevShuffled !== st?.isShuffled
+    ) {
       const prevScroll = mainEl ? mainEl.scrollTop : 0;
       renderView();
       if (mainEl) mainEl.scrollTop = prevScroll;
@@ -3062,6 +3860,16 @@ async function boot() {
         } else {
           renderInspectorUI({ scrollBehavior: trackChanged ? "smooth" : null });
         }
+      }
+    }
+  });
+
+  window.addEventListener("beforeunload", () => {
+    if (pipWindow && !pipWindow.closed) {
+      try {
+        pipWindow.close();
+      } catch {
+        // ignore
       }
     }
   });

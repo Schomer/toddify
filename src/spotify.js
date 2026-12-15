@@ -205,6 +205,31 @@ class SpotifyBridge {
     return this;
   }
 
+  focusMainWindow() {
+    if (!this.focusMainWindowAPI) {
+      this.focusMainWindowAPI =
+        this._resolveRegistrySymbol("FocusMainWindowAPI") ||
+        (typeof this.platform?.getFocusMainWindowAPI === "function"
+          ? this.platform.getFocusMainWindowAPI()
+          : null);
+    }
+    let handled = false;
+    if (this.focusMainWindowAPI && typeof this.focusMainWindowAPI.focusMainWindow === "function") {
+      try {
+        this.focusMainWindowAPI.focusMainWindow();
+        handled = true;
+      } catch {
+        // fall through to window.focus()
+      }
+    }
+    try {
+      window.focus();
+    } catch {
+      // ignore
+    }
+    return handled;
+  }
+
   getDiagnostics() {
     const wnDoc = this._findWhatsNewDoc();
     return {
@@ -615,6 +640,7 @@ class SpotifyBridge {
       if (!this.likedSongsUri) this.likedSongsUri = this._resolveRegistrySymbol("LibraryLikedSongsUri");
       if (!this.recentsAPI) this.recentsAPI = this._resolveRegistrySymbol("RecentsAPI");
       if (!this.recentlyPlayedAPI) this.recentlyPlayedAPI = this._resolveRegistrySymbol("RecentlyPlayedAPI");
+      if (!this.focusMainWindowAPI) this.focusMainWindowAPI = this._resolveRegistrySymbol("FocusMainWindowAPI");
 
       // Module 56326 exports RecentlyPlayedAPI symbol (X6) in xpui-routes-recently-played.js
       if (!this.recentlyPlayedAPI) {
@@ -1529,7 +1555,7 @@ class SpotifyBridge {
       contextName,
       contextImage: resolveImageUrl(raw.context?.metadata?.image_url || ""),
       isPaused,
-      isShuffled: Boolean(raw.shuffle),
+      isShuffled: Boolean(raw.shuffle ?? raw.options?.shuffling_context),
       repeat: raw.repeat || 0,
       duration,
       position: livePosition,
@@ -1672,8 +1698,13 @@ class SpotifyBridge {
   }
 
   async setShuffle(enabled) {
-    if (this.playerAPI?.setShuffle) return this.playerAPI.setShuffle(Boolean(enabled));
-    await this.webApi(`/me/player/shuffle?state=${Boolean(enabled)}`, { method: "PUT" });
+    const next = Boolean(enabled);
+    if (this.playerAPI?.setShuffle) {
+      await this.playerAPI.setShuffle(next);
+      this._emitPlayerState();
+      return;
+    }
+    await this.webApi(`/me/player/shuffle?state=${next}`, { method: "PUT" });
   }
 
   async cycleRepeat() {
@@ -2816,11 +2847,17 @@ class SpotifyBridge {
         const detail = await this.getInspectorItem(ctxUri);
         const tracks = detail?.kind === "artist" ? detail.topTracks || [] : detail?.tracks || [];
         if (tracks.length) {
+          const fallbackImg = detail.image || "";
+          const withArt = fallbackImg
+            ? tracks.map((t) => (t.image ? t : { ...t, image: fallbackImg }))
+            : tracks;
           return {
             title: detail.title || playerState.contextName || "Up Next",
+            subtitle: detail.subtitle || "",
+            image: detail.image || playerState.contextImage || "",
             uri: ctxUri,
             kind: detail.kind || uriType(ctxUri),
-            tracks,
+            tracks: withArt,
           };
         }
       } catch {
@@ -2857,11 +2894,17 @@ class SpotifyBridge {
       try {
         const alb = await this.getInspectorItem(playerState.albumUri);
         if (alb?.tracks?.length) {
+          const fallbackImg = alb.image || playerState.image || "";
+          const withArt = fallbackImg
+            ? alb.tracks.map((t) => (t.image ? t : { ...t, image: fallbackImg }))
+            : alb.tracks;
           return {
             title: alb.title || playerState.albumName || "Album",
+            subtitle: alb.subtitle || playerState.artistText || "",
+            image: alb.image || playerState.image || "",
             uri: playerState.albumUri,
             kind: "album",
-            tracks: alb.tracks,
+            tracks: withArt,
           };
         }
       } catch {
@@ -2881,6 +2924,7 @@ class SpotifyBridge {
             uri: curTrackUri,
             title: playerState.name || "",
             artist: playerState.artistText || "",
+            image: playerState.image || "",
             duration: playerState.duration || 0,
           },
         ],

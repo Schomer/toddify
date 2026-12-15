@@ -39,12 +39,16 @@ else
 fi
 chmod +x "$MACOS_DIR/Toddify"
 
-# Copy Info.plist with version stamped
+# Copy Info.plist with version stamped and app icon
 sed "s/__VERSION__/$VERSION/g" "$ROOT_DIR/installer/Info.plist" > "$CONTENTS/Info.plist"
+if [ -f "$ROOT_DIR/assets/toddify-icon.icns" ]; then
+  cp "$ROOT_DIR/assets/toddify-icon.icns" "$RESOURCES_DIR/AppIcon.icns"
+fi
 
 # Bundle fallback Toddify source files
 cp "$ROOT_DIR/package.json" "$SRC_BUNDLE/package.json"
 cp "$ROOT_DIR/src/icons.js" \
+   "$ROOT_DIR/src/color.js" \
    "$ROOT_DIR/src/spotify.js" \
    "$ROOT_DIR/src/views.js" \
    "$ROOT_DIR/src/main.js" \
