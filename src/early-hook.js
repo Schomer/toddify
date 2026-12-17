@@ -9,9 +9,13 @@
     ops: Object.create(null),
     whatsNewOpName: null,
     lastHomeData: null,
+    lastHomeMusicData: null,
     lastFollowingHomeData: null,
     lastWhatsNewData: null,
+    lastWhatsNewAlbumsData: null,
+    lastWhatsNewEpisodesData: null,
     lastRecentsData: null,
+    internalFetchDepth: 0,
     listeners: new Set(),
   };
   window.__toddifyNet = state;
@@ -113,6 +117,7 @@
         // Never interfere with Spotify's own fetch
       }
 
+      const isInternal = state.internalFetchDepth > 0;
       const promise = origFetch.apply(this, arguments);
       const opName = meta?.opName || "";
       const isWhatsNew = /whatsnew/i.test(opName);
@@ -121,19 +126,32 @@
           .then((res) => res.clone().json())
           .then((json) => {
             if (opName === "home" && json?.data?.home) {
-              if (meta?.variables?.facet === "music-following-chip") {
+              const facet = meta?.variables?.facet;
+              if (facet === "music-following-chip") {
                 state.lastFollowingHomeData = json.data.home;
-                notify("whatsNew", json.data.home);
+                if (!isInternal) notify("whatsNew", json.data.home);
+              } else if (facet === "music-chip") {
+                state.lastHomeMusicData = json.data.home;
+                if (!isInternal) notify("home", json.data.home);
               } else {
                 state.lastHomeData = json.data.home;
-                notify("home", json.data.home);
+                if (!isInternal) notify("home", json.data.home);
               }
             } else if (isWhatsNew && json?.data?.whatsNewFeedItems) {
-              state.lastWhatsNewData = json.data.whatsNewFeedItems;
-              notify("whatsNew", json.data.whatsNewFeedItems);
+              const types = Array.isArray(meta?.variables?.includedContentTypes)
+                ? meta.variables.includedContentTypes
+                : [];
+              if (types.length === 1 && types[0] === "EPISODE") {
+                state.lastWhatsNewEpisodesData = json.data.whatsNewFeedItems;
+              } else if (types.length === 1 && types[0] === "ALBUM") {
+                state.lastWhatsNewAlbumsData = json.data.whatsNewFeedItems;
+              } else {
+                state.lastWhatsNewData = json.data.whatsNewFeedItems;
+              }
+              if (!isInternal) notify("whatsNew", json.data.whatsNewFeedItems);
             } else if (opName === "recents" && json?.data) {
               state.lastRecentsData = json.data;
-              notify("recents", json.data);
+              if (!isInternal) notify("recents", json.data);
             }
           })
           .catch(() => {});

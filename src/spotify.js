@@ -96,6 +96,8 @@ export function uriType(uri) {
   if (str.includes(":artist:")) return "artist";
   if (str.includes(":track:")) return "track";
   if (str.includes(":station:")) return "radio";
+  if (str.includes(":show:") || str.includes(":episode:")) return "podcast";
+  if (str.includes(":audiobook:") || str.includes(":chapter:")) return "audiobook";
   if (str.includes(":page:") || str.includes(":section:")) return "browse";
   if (str.includes(":collection")) return "playlist";
   return "unknown";
@@ -155,6 +157,7 @@ class SpotifyBridge {
     this.playerAPI = null;
     this.playbackAPI = null;
     this.playlistAPI = null;
+    this.showAPI = null;
     this.recentsAPI = null;
     this.recentlyPlayedAPI = null;
     this.libraryAPI = null;
@@ -165,6 +168,12 @@ class SpotifyBridge {
     this.likedSongsUri = null;
     this.authAPI = null;
     this.cosmos = null;
+    this.videoAPI = null;
+    this.videoContainerService = null;
+    this._activeContainerRefFn = null;
+    this._attachedVideo = null;
+    this._forceVideoVisible = false;
+    this._origSetIsVideoVisible = null;
     this.equalizerAPI = null;
     this.equalizerListeners = new Set();
     this._eqEnabled = false;
@@ -187,6 +196,9 @@ class SpotifyBridge {
     this._detailCache = new Map();
     this._detailInFlight = new Map();
     this._lovedTrackCache = new Map();
+    this._episodeVideoCache = new Map();
+    this._episodeVideoInFlight = new Set();
+    this._recentTracksCache = null;
     this.playerListeners = new Set();
     this._playerPollTimer = null;
     this._currentState = null;
@@ -202,6 +214,7 @@ class SpotifyBridge {
     this._probeAudioSettings().catch(() => {});
     this.ready = true;
     window.__toddifyDebug = () => this.getDiagnostics();
+    window.__toddifyVideoDebug = () => this.getVideoDiagnostics();
     return this;
   }
 
@@ -242,6 +255,8 @@ class SpotifyBridge {
       hasLibraryAPI: Boolean(this.libraryAPI),
       hasRootlistAPI: Boolean(this.rootlistAPI),
       hasLikedSongsUri: Boolean(this._resolveLikedSongsUri(false)),
+      hasFocusMainWindowAPI: Boolean(this.focusMainWindowAPI),
+      hasVideoAPI: Boolean(this.getVideoAPI()),
       hasAuthAPI: Boolean(this.authAPI),
       hasCosmos: Boolean(this.cosmos),
       hasGqlRequest: Boolean(this.gqlRequest),
@@ -417,6 +432,18 @@ class SpotifyBridge {
       }
     }
 
+    // VideoContainerService (unique fingerprint: createContainerRef)
+    if (!this.videoContainerService && typeof obj.createContainerRef === "function") {
+      this.videoContainerService = obj;
+    }
+    // VideoAPI (unique fingerprint: setIsVideoVisible + setWindow)
+    if (
+      !this.videoAPI &&
+      typeof obj.setIsVideoVisible === "function" &&
+      typeof obj.setWindow === "function"
+    ) {
+      this.videoAPI = obj;
+    }
     // PlayerAPI
     if (
       !this.playerAPI &&
@@ -440,6 +467,15 @@ class SpotifyBridge {
       typeof obj.getEpisodeOrChapter !== "function"
     ) {
       this.playlistAPI = obj;
+    }
+    // ShowAPI (podcasts & audiobooks metadata, episodes, chapters)
+    if (
+      !this.showAPI &&
+      typeof obj.getMetadata === "function" &&
+      typeof obj.getContents === "function" &&
+      typeof obj.getEpisodeOrChapter === "function"
+    ) {
+      this.showAPI = obj;
     }
     // RecentsAPI
     if (
@@ -631,6 +667,7 @@ class SpotifyBridge {
       if (!this.playerAPI) this.playerAPI = this._resolveRegistrySymbol("PlayerAPI");
       if (!this.playbackAPI) this.playbackAPI = this._resolveRegistrySymbol("PlaybackAPI");
       if (!this.playlistAPI) this.playlistAPI = this._resolveRegistrySymbol("PlaylistAPI");
+      if (!this.showAPI) this.showAPI = this._resolveRegistrySymbol("ShowAPI");
       if (!this.libraryAPI) this.libraryAPI = this._resolveRegistrySymbol("LibraryAPI");
       if (!this.rootlistAPI) this.rootlistAPI = this._resolveRegistrySymbol("RootlistAPI");
       if (!this.followAPI) this.followAPI = this._resolveRegistrySymbol("FollowAPI");
@@ -641,6 +678,7 @@ class SpotifyBridge {
       if (!this.recentsAPI) this.recentsAPI = this._resolveRegistrySymbol("RecentsAPI");
       if (!this.recentlyPlayedAPI) this.recentlyPlayedAPI = this._resolveRegistrySymbol("RecentlyPlayedAPI");
       if (!this.focusMainWindowAPI) this.focusMainWindowAPI = this._resolveRegistrySymbol("FocusMainWindowAPI");
+      if (!this.videoAPI) this.videoAPI = this._resolveRegistrySymbol("VideoAPI");
 
       // Module 56326 exports RecentlyPlayedAPI symbol (X6) in xpui-routes-recently-played.js
       if (!this.recentlyPlayedAPI) {
@@ -703,7 +741,7 @@ class SpotifyBridge {
 
       // Inspect every Map property on registry (values AND Symbol keys!) so unique Symbol(...) DI tokens resolve too
       const seen = new Set();
-      const targetKeyRe = /playlist|recents|recently|library|rootlist|player|playback|auth|cosmos/i;
+      const targetKeyRe = /playlist|show|recents|recently|library|rootlist|player|playback|auth|cosmos/i;
       for (const k of Object.keys(this.registry)) {
         try {
           const sub = this.registry[k];
@@ -759,6 +797,7 @@ class SpotifyBridge {
     this.playerAPI = this.playerAPI || tryCall("getPlayerAPI") || p.PlayerAPI || null;
     this.playbackAPI = this.playbackAPI || tryCall("getPlaybackAPI") || p.PlaybackAPI || null;
     this.playlistAPI = this.playlistAPI || tryCall("getPlaylistAPI") || p.PlaylistAPI || null;
+    this.showAPI = this.showAPI || tryCall("getShowAPI") || p.ShowAPI || null;
     this.libraryAPI = this.libraryAPI || tryCall("getLibraryAPI") || p.LibraryAPI || null;
     this.rootlistAPI = this.rootlistAPI || tryCall("getRootlistAPI") || p.RootlistAPI || null;
     this.followAPI = this.followAPI || tryCall("getFollowAPI") || p.FollowAPI || null;
@@ -1421,62 +1460,68 @@ class SpotifyBridge {
       throw new Error("Invalid GraphQL document");
     }
 
-    // 1. Prefer Spotify's native internal GraphQL runner (uses CEF/Cosmos transport, zero Web API limits!)
-    if (this.gqlRequest) {
-      try {
-        const res = await this.gqlRequest(doc, variables);
-        if (res?.data) return res.data;
-      } catch {
-        // try gqlLoader / direct Pathfinder fetch below
+    const net = window.__toddifyNet;
+    if (net) net.internalFetchDepth = (net.internalFetchDepth || 0) + 1;
+    try {
+      // 1. Prefer Spotify's native internal GraphQL runner (uses CEF/Cosmos transport, zero Web API limits!)
+      if (this.gqlRequest) {
+        try {
+          const res = await this.gqlRequest(doc, variables);
+          if (res?.data) return res.data;
+        } catch {
+          // try gqlLoader / direct Pathfinder fetch below
+        }
       }
-    }
-    if (this.gqlLoader && typeof this.gqlLoader.query === "function") {
-      try {
-        const res = await this.gqlLoader.query(doc, variables);
-        if (res?.data) return res.data;
-      } catch {
-        // fall through
+      if (this.gqlLoader && typeof this.gqlLoader.query === "function") {
+        try {
+          const res = await this.gqlLoader.query(doc, variables);
+          if (res?.data) return res.data;
+        } catch {
+          // fall through
+        }
       }
-    }
 
-    // 2. Direct Pathfinder fetch using Spotify's live desktop Bearer + client-token headers
-    const token = await this.getAccessToken();
-    if (!token) throw new Error("Spotify session token not ready yet");
-    const headers = {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      "app-platform": "WebPlayer",
-    };
-    if (window.__toddifyNet?.clientToken) {
-      headers["client-token"] = window.__toddifyNet.clientToken;
-    }
-    if (window.__toddifyNet?.appVersion) {
-      headers["spotify-app-version"] = window.__toddifyNet.appVersion;
-    }
+      // 2. Direct Pathfinder fetch using Spotify's live desktop Bearer + client-token headers
+      const token = await this.getAccessToken();
+      if (!token) throw new Error("Spotify session token not ready yet");
+      const headers = {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "app-platform": "WebPlayer",
+      };
+      if (window.__toddifyNet?.clientToken) {
+        headers["client-token"] = window.__toddifyNet.clientToken;
+      }
+      if (window.__toddifyNet?.appVersion) {
+        headers["spotify-app-version"] = window.__toddifyNet.appVersion;
+      }
 
-    const res = await fetch(PATHFINDER_URL, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        operationName: doc.name,
-        variables,
-        extensions: {
-          persistedQuery: {
-            version: 1,
-            sha256Hash: doc.sha256Hash,
+      const res = await fetch(PATHFINDER_URL, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          operationName: doc.name,
+          variables,
+          extensions: {
+            persistedQuery: {
+              version: 1,
+              sha256Hash: doc.sha256Hash,
+            },
           },
-        },
-      }),
-    });
-    if (!res.ok) {
-      throw new Error(`Pathfinder ${doc.name} failed (${res.status})`);
+        }),
+      });
+      if (!res.ok) {
+        throw new Error(`Pathfinder ${doc.name} failed (${res.status})`);
+      }
+      const json = await res.json();
+      if (json?.errors?.length && !json?.data) {
+        throw new Error(json.errors[0]?.message || `Pathfinder ${doc.name} error`);
+      }
+      return json?.data || null;
+    } finally {
+      if (net) net.internalFetchDepth = Math.max(0, (net.internalFetchDepth || 1) - 1);
     }
-    const json = await res.json();
-    if (json?.errors?.length && !json?.data) {
-      throw new Error(json.errors[0]?.message || `Pathfinder ${doc.name} error`);
-    }
-    return json?.data || null;
   }
 
   async pathfinder(operationName, variables = {}) {
@@ -1538,9 +1583,68 @@ class SpotifyBridge {
         : typeof raw.isPlaying === "boolean"
           ? !raw.isPlaying
           : Boolean(raw.is_paused);
+    const rawSpeed = Number(
+      raw.speed ?? raw.playbackSpeed ?? raw.playback_speed ?? raw.options?.playback_speed ?? this._playbackSpeed ?? 1
+    );
+    const speed = Number.isFinite(rawSpeed) && rawSpeed > 0 ? Math.round(rawSpeed * 100) / 100 : 1;
     const livePosition = isPaused
       ? position
-      : Math.min(duration, position + Math.max(0, Date.now() - timestamp));
+      : Math.min(duration, position + Math.max(0, Date.now() - timestamp) * speed);
+
+    let hasVideo = false;
+    try {
+      const videoHelper = safeRequire(351);
+      if (typeof videoHelper?.A3 === "function" && videoHelper.A3(raw)) {
+        hasVideo = true;
+      }
+    } catch {
+      // ignore
+    }
+    if (!hasVideo) {
+      const itemMediaType = String(item.mediaType || "").toLowerCase();
+      const metaMediaType = String(meta["media.type"] || meta.media_type || "").toLowerCase();
+      const metaHasVideoKey = Object.entries(meta).some(([k, v]) => {
+        if (!/video|manifest/i.test(k)) return false;
+        if (v === true) return true;
+        const sv = String(v ?? "").trim().toLowerCase();
+        return Boolean(sv && sv !== "false" && sv !== "0" && sv !== "none" && sv !== "audio");
+      });
+      hasVideo = Boolean(
+        itemMediaType === "video" ||
+          metaMediaType === "video" ||
+          item.hasVideo === true ||
+          item.isVideo === true ||
+          metaHasVideoKey ||
+          item.videoManifestId ||
+          (Array.isArray(item.mediaTypes) && item.mediaTypes.some((t) => /video/i.test(String(t))))
+      );
+    }
+
+    const isEpisode = Boolean(
+      String(item.uri || "").includes(":episode:") ||
+        String(item.type || "").toLowerCase() === "episode"
+    );
+    const isSpoken = Boolean(
+      isEpisode ||
+        String(item.uri || "").includes(":chapter:") ||
+        String(item.type || "").toLowerCase() === "chapter" ||
+        String(meta.is_audiobook || "").toLowerCase() === "true" ||
+        contextUri.includes(":show:") ||
+        contextUri.includes(":audiobook:")
+    );
+    const showUri =
+      [item.show?.uri, item.show?.link, albumUri, contextUri].find(
+        (u) => typeof u === "string" && (u.includes(":show:") || u.includes(":audiobook:"))
+      ) || "";
+
+    if (!hasVideo && item.uri) {
+      const cached = this._episodeVideoCache.get(item.uri);
+      if (cached === true) {
+        hasVideo = true;
+      } else if (cached === undefined && isEpisode) {
+        this._probeEpisodeVideo(item.uri);
+      }
+    }
 
     return {
       uri: item.uri || "",
@@ -1550,6 +1654,7 @@ class SpotifyBridge {
       artistText: artists.map((a) => a.name).filter(Boolean).join(", "),
       albumName,
       albumUri,
+      showUri,
       image: resolveImageUrl(images),
       contextUri,
       contextName,
@@ -1562,7 +1667,586 @@ class SpotifyBridge {
       positionAsOfTimestamp: position,
       timestamp,
       volume: this._volume,
+      speed,
+      hasVideo,
+      isEpisode,
+      isSpoken,
+      mediaType: hasVideo ? "video" : String(item.mediaType || "audio").toLowerCase(),
     };
+  }
+
+  // ---------- Video Playback Surface & Picture-in-Picture ----------
+
+  _probeEpisodeVideo(uri) {
+    if (!uri || this._episodeVideoCache.has(uri) || this._episodeVideoInFlight.has(uri)) return;
+    if (!this.showAPI) this._hydrateFromRegistryAndPlatform();
+    if (!this.showAPI || typeof this.showAPI.getEpisodeOrChapter !== "function") return;
+    this._episodeVideoInFlight.add(uri);
+    Promise.resolve(this.showAPI.getEpisodeOrChapter(uri))
+      .then((rawEp) => {
+        const ep = rawEp?.data || rawEp?.episode || rawEp;
+        const mediaTypes = Array.isArray(ep?.mediaTypes) ? ep.mediaTypes : [];
+        const hasVideoMediaType = mediaTypes.some((t) => {
+          if (typeof t === "number") return t === 2;
+          return /video/i.test(String(t || ""));
+        });
+        const isVideo = Boolean(
+          hasVideoMediaType ||
+            /video/i.test(String(ep?.mediaType || "")) ||
+            ep?.hasVideo === true ||
+            ep?.isVideo === true ||
+            Boolean(ep?.video) ||
+            (Array.isArray(ep?.formats) && ep.formats.some((f) => /video/i.test(String(f)))) ||
+            (Array.isArray(ep?.sixteenByNineCoverImages) && ep.sixteenByNineCoverImages.length > 0)
+        );
+        this._episodeVideoCache.set(uri, isVideo);
+        if (isVideo && this._currentState?.uri === uri) {
+          this._emitPlayerState();
+        }
+      })
+      .catch(() => {
+        this._episodeVideoCache.set(uri, false);
+      })
+      .finally(() => {
+        this._episodeVideoInFlight.delete(uri);
+      });
+  }
+
+  getVideoAPI() {
+    if (!this.videoAPI) {
+      this.videoAPI =
+        this._resolveRegistrySymbol("VideoAPI") ||
+        (typeof this.platform?.getVideoAPI === "function" ? this.platform.getVideoAPI() : null);
+    }
+    if (!this.videoAPI && this.registry && window.__toddifyRuntime?.cache) {
+      const cache = window.__toddifyRuntime.cache;
+      for (const id of Object.keys(cache)) {
+        const exp = cache[id]?.exports;
+        if (!exp || typeof exp !== "object") continue;
+        for (const k of Object.keys(exp)) {
+          try {
+            const val = exp[k];
+            if (typeof val === "symbol" && val.description === "VideoAPI") {
+              const svc = this.registry.resolve(val);
+              if (svc && typeof svc === "object") {
+                this.videoAPI = svc;
+                return this.videoAPI;
+              }
+            } else if (
+              val &&
+              typeof val === "object" &&
+              typeof val.setIsVideoVisible === "function" &&
+              typeof val.setWindow === "function"
+            ) {
+              this.videoAPI = val;
+              return this.videoAPI;
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+    return this.videoAPI;
+  }
+
+  getVideoContainerService() {
+    if (this.videoContainerService) return this.videoContainerService;
+    // Try common registry symbol names first
+    for (const symName of [
+      "VideoContainerAPI",
+      "VideoSurfaceAPI",
+      "VideoPlayerAPI",
+      "VideoPlayerContainerAPI",
+      "VideoElementAPI",
+    ]) {
+      const svc = this._resolveRegistrySymbol(symName);
+      if (svc && typeof svc.createContainerRef === "function") {
+        this.videoContainerService = svc;
+        return svc;
+      }
+    }
+    // Scan loaded webpack modules for any Symbol token that resolves to a service with createContainerRef()
+    if (this.registry && typeof this.registry.resolve === "function" && window.__toddifyRuntime?.cache) {
+      const cache = window.__toddifyRuntime.cache;
+      const triedSymbols = new Set();
+      for (const id of Object.keys(cache)) {
+        const exp = cache[id]?.exports;
+        if (!exp || typeof exp !== "object") continue;
+        for (const k of Object.keys(exp)) {
+          let val;
+          try {
+            val = exp[k];
+          } catch {
+            continue;
+          }
+          if (typeof val === "symbol" && !triedSymbols.has(val)) {
+            triedSymbols.add(val);
+            try {
+              const svc = this.registry.resolve(val);
+              if (svc && typeof svc === "object" && typeof svc.createContainerRef === "function") {
+                this.videoContainerService = svc;
+                return svc;
+              }
+            } catch {
+              // ignore
+            }
+          } else if (val && typeof val === "object" && typeof val.createContainerRef === "function") {
+            this.videoContainerService = val;
+            return val;
+          }
+        }
+      }
+    }
+    return this.videoContainerService;
+  }
+
+  _installVideoVisibilityGuard(api) {
+    if (!api || typeof api.setIsVideoVisible !== "function") return;
+    if (api.__toddifyGuarded) return;
+    const orig = api.setIsVideoVisible.bind(api);
+    this._origSetIsVideoVisible = orig;
+    api.setIsVideoVisible = (visible) => {
+      if (this._forceVideoVisible && !visible) {
+        return orig(true);
+      }
+      return orig(visible);
+    };
+    api.__toddifyGuarded = true;
+  }
+
+  _resolveVideoAttachMethods(api) {
+    if (!api) return [];
+    const skip = new Set([
+      "setWindow",
+      "setIsVideoVisible",
+      "reportVideoMode",
+      "setPip",
+      "setQuality",
+      "getEvents",
+      "getCapabilities",
+      "detach",
+      "detachElement",
+      "unmount",
+      "removeElement",
+    ]);
+    const found = [];
+
+    // 1. Inspect Spotify's own useVideoContainerRef hook (module 83619) for the exact method name
+    try {
+      const mod = safeRequire(83619);
+      const hookFn = mod?.y || (typeof mod === "function" ? mod : null);
+      if (typeof hookFn === "function") {
+        const src = Function.prototype.toString.call(hookFn);
+        const re = /\.([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(/g;
+        let m;
+        while ((m = re.exec(src)) !== null) {
+          const name = m[1];
+          if (!skip.has(name) && typeof api[name] === "function" && !found.includes(name)) {
+            found.push(name);
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    // 2. Known candidate names
+    const candidates = [
+      "setContainerElement",
+      "attachVideoElement",
+      "attachElement",
+      "setContainer",
+      "mountContainer",
+      "registerContainer",
+      "attachContainer",
+      "setElement",
+      "mount",
+      "attach",
+      "setVideoContainer",
+      "setTargetElement",
+    ];
+    for (const name of candidates) {
+      if (!skip.has(name) && typeof api[name] === "function" && !found.includes(name)) {
+        found.push(name);
+      }
+    }
+
+    // 3. Any prototype/own method matching container/element/mount/attach
+    try {
+      const allMethods = new Set([
+        ...Object.getOwnPropertyNames(Object.getPrototypeOf(api) || {}),
+        ...Object.keys(api),
+      ]);
+      for (const name of allMethods) {
+        if (
+          !skip.has(name) &&
+          !found.includes(name) &&
+          typeof api[name] === "function" &&
+          /^(?:attach|mount|bind|register|set)(?:Video)?(?:Container|Element|Target|Node|Host)/i.test(name)
+        ) {
+          found.push(name);
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    return found;
+  }
+
+  _extractVideoFromObject(obj, depth = 0, seen = new Set()) {
+    if (!obj || typeof obj !== "object" || seen.has(obj) || depth > 2) return null;
+    seen.add(obj);
+    if (obj.tagName === "VIDEO" && typeof obj.play === "function") return obj;
+    const directKeys = ["videoElement", "_videoElement", "element", "_element", "video", "_video"];
+    for (const key of directKeys) {
+      try {
+        const v = obj[key];
+        if (v && typeof v === "object" && v.tagName === "VIDEO") return v;
+      } catch {
+        // ignore getter errors
+      }
+    }
+    if (typeof obj.getVideoElement === "function") {
+      try {
+        const v = obj.getVideoElement();
+        if (v && v.tagName === "VIDEO") return v;
+      } catch {
+        // ignore
+      }
+    }
+    if (depth < 2) {
+      const subKeys = ["_player", "player", "_betamaxPlayer", "betamaxPlayer", "_videoPlayer", "videoPlayer", "_session", "_playbackSession", "playbackSession"];
+      for (const key of subKeys) {
+        try {
+          const sub = obj[key];
+          if (sub && typeof sub === "object") {
+            const hit = this._extractVideoFromObject(sub, depth + 1, seen);
+            if (hit) return hit;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return null;
+  }
+
+  _findVideoElement(extraDoc = null) {
+    const api = this.getVideoAPI();
+    const fromApi = this._extractVideoFromObject(api);
+    if (fromApi) return fromApi;
+
+    const docs = [extraDoc, document].filter(Boolean);
+    const candidates = [];
+    for (const d of docs) {
+      try {
+        const list = d.querySelectorAll('.VideoPlayer__container video, [data-video-container] video, #main video, video');
+        for (const el of list) {
+          if (el && el.tagName === "VIDEO" && !candidates.includes(el)) {
+            candidates.push(el);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (!candidates.length) return null;
+    const active =
+      candidates.find((v) => v.readyState > 0 || v.currentSrc || v.src || v.srcObject) ||
+      candidates[0];
+    return active || null;
+  }
+
+  getVideoDiagnostics() {
+    const api = this.getVideoAPI();
+    const videoEl = this._findVideoElement();
+    const apiMethods = api
+      ? Object.getOwnPropertyNames(Object.getPrototypeOf(api) || {})
+          .concat(Object.keys(api))
+          .filter((k) => typeof api[k] === "function")
+      : [];
+    return {
+      hasVideoAPI: Boolean(api),
+      hasContainerSvc: Boolean(this.getVideoContainerService()),
+      apiMethods: [...new Set(apiMethods)].sort(),
+      hasVideoInState: Boolean(this._currentState?.hasVideo),
+      mediaType: this._currentState?.mediaType || null,
+      foundVideoElement: Boolean(videoEl),
+      videoReadyState: videoEl?.readyState ?? null,
+      videoWidth: videoEl?.videoWidth ?? null,
+      videoHeight: videoEl?.videoHeight ?? null,
+      attached: Boolean(this._attachedVideo?.videoEl || this._activeContainerRefFn),
+    };
+  }
+
+  async attachVideoToContainer(containerEl, targetWin = window) {
+    if (!containerEl) return { ok: false, videoEl: null };
+    const api = this.getVideoAPI();
+    const targetDoc = containerEl.ownerDocument || targetWin?.document || document;
+
+    this._forceVideoVisible = true;
+    this._installVideoVisibilityGuard(api);
+
+    try {
+      containerEl.classList.add("VideoPlayer__container");
+      containerEl.setAttribute("data-video-container", "true");
+      containerEl.setAttribute("data-testid", "video-player-document-pip");
+    } catch {
+      // ignore
+    }
+
+    try {
+      if (api && typeof api.setWindow === "function" && targetWin) {
+        api.setWindow(targetWin);
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      if (api && typeof api.setIsVideoVisible === "function") {
+        api.setIsVideoVisible(true);
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      if (api && typeof api.reportVideoMode === "function") {
+        api.reportVideoMode(targetWin && targetWin !== window ? "documentPip" : "npv");
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      if (api && typeof api.setVideoSurface === "function") {
+        api.setVideoSurface(targetWin && targetWin !== window ? "documentPip" : "npv");
+      }
+    } catch {
+      // ignore
+    }
+
+    // Mount via Spotify's native createContainerRef() service (the exact hook used by Spotify's own PiP)
+    const containerSvc = this.getVideoContainerService();
+    if (containerSvc && typeof containerSvc.createContainerRef === "function") {
+      try {
+        if (typeof this._activeContainerRefFn === "function") {
+          try {
+            this._activeContainerRefFn(null);
+          } catch {
+            // ignore
+          }
+        }
+        const refFn = containerSvc.createContainerRef();
+        if (typeof refFn === "function") {
+          refFn(containerEl);
+          this._activeContainerRefFn = refFn;
+        }
+      } catch {
+        // fall through to direct DOM lookup
+      }
+    }
+
+    // Wait briefly for Spotify's <video> element to appear if it is initializing
+    let videoEl = containerEl.querySelector("video") || this._findVideoElement(targetDoc);
+    if (!videoEl) {
+      for (let i = 0; i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 125));
+        videoEl = containerEl.querySelector("video") || this._findVideoElement(targetDoc);
+        if (videoEl) break;
+      }
+    }
+
+    if (!videoEl) {
+      return { ok: false, videoEl: null };
+    }
+
+    if (!containerEl.contains(videoEl)) {
+      const prevHome =
+        this._attachedVideo?.videoEl === videoEl
+          ? {
+              originalParent: this._attachedVideo.originalParent,
+              originalNextSibling: this._attachedVideo.originalNextSibling,
+              originalStyle: this._attachedVideo.originalStyle,
+            }
+          : {
+              originalParent: videoEl.parentNode || null,
+              originalNextSibling: videoEl.nextSibling || null,
+              originalStyle: videoEl.getAttribute("style"),
+            };
+
+      try {
+        if (targetDoc && videoEl.ownerDocument !== targetDoc && typeof targetDoc.adoptNode === "function") {
+          targetDoc.adoptNode(videoEl);
+        }
+        containerEl.appendChild(videoEl);
+      } catch {
+        return { ok: false, videoEl };
+      }
+
+      this._attachedVideo = {
+        ...prevHome,
+        videoEl,
+        containerEl,
+        targetWin,
+        movedByToddify: true,
+      };
+    } else if (!this._attachedVideo || this._attachedVideo.videoEl !== videoEl) {
+      this._attachedVideo = {
+        ...(this._attachedVideo || {}),
+        videoEl,
+        containerEl,
+        targetWin,
+        movedByToddify: false,
+      };
+    }
+
+    // Ensure the video element is visible and playing if Spotify is not paused
+    try {
+      videoEl.style.visibility = "visible";
+      videoEl.style.opacity = "1";
+      videoEl.style.display = "block";
+      videoEl.style.width = "100%";
+      videoEl.style.height = "100%";
+      videoEl.style.objectFit = "contain";
+      if (!this._currentState?.isPaused && videoEl.paused && typeof videoEl.play === "function") {
+        videoEl.play().catch(() => {});
+      }
+    } catch {
+      // ignore
+    }
+
+    return { ok: true, videoEl };
+  }
+
+  detachVideo() {
+    this._forceVideoVisible = false;
+    const info = this._attachedVideo;
+    this._attachedVideo = null;
+
+    if (typeof this._activeContainerRefFn === "function") {
+      try {
+        this._activeContainerRefFn(null);
+      } catch {
+        // ignore
+      }
+      this._activeContainerRefFn = null;
+    }
+
+    // Rescue any <video> element still sitting inside the pop-out container before win.close() destroys its document
+    const containerEl = info?.containerEl || null;
+    const leftoverVideo =
+      (containerEl && containerEl.querySelector("video")) ||
+      (info?.videoEl && info.videoEl.ownerDocument !== document ? info.videoEl : null);
+
+    if (leftoverVideo) {
+      try {
+        if (info?.movedByToddify && info.originalParent && info.originalParent.isConnected) {
+          if (info.originalStyle === null || info.originalStyle === undefined) {
+            leftoverVideo.removeAttribute("style");
+          } else {
+            leftoverVideo.setAttribute("style", info.originalStyle);
+          }
+          if (info.originalNextSibling && info.originalNextSibling.parentNode === info.originalParent) {
+            info.originalParent.insertBefore(leftoverVideo, info.originalNextSibling);
+          } else {
+            info.originalParent.appendChild(leftoverVideo);
+          }
+        } else if (leftoverVideo.ownerDocument !== document) {
+          // Move back into main document's hidden #main so closing the PiP window never destroys Spotify's <video>
+          let dock = document.getElementById("toddify-video-dock");
+          if (!dock) {
+            dock = document.createElement("div");
+            dock.id = "toddify-video-dock";
+            dock.style.cssText = "position:fixed;width:1px;height:1px;opacity:0;pointer-events:none;overflow:hidden;";
+            (document.getElementById("main") || document.body).appendChild(dock);
+          }
+          dock.appendChild(leftoverVideo);
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const api = this.getVideoAPI();
+    if (api) {
+      try {
+        if (typeof api.detach === "function") api.detach();
+        else if (typeof api.detachElement === "function") api.detachElement();
+      } catch {
+        // ignore
+      }
+      try {
+        if (typeof api.setWindow === "function") api.setWindow(window);
+      } catch {
+        // ignore
+      }
+      try {
+        if (typeof this._origSetIsVideoVisible === "function") {
+          this._origSetIsVideoVisible(false);
+        } else if (typeof api.setIsVideoVisible === "function") {
+          api.setIsVideoVisible(false);
+        }
+      } catch {
+        // ignore
+      }
+      try {
+        if (typeof api.reportVideoMode === "function") api.reportVideoMode("none");
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  async enterNativePictureInPicture() {
+    const api = this.getVideoAPI();
+    try {
+      if (api && typeof api.setIsVideoVisible === "function") api.setIsVideoVisible(true);
+      if (api && typeof api.reportVideoMode === "function") api.reportVideoMode("pip");
+    } catch {
+      // ignore
+    }
+
+    if (api && typeof api.setPip === "function") {
+      try {
+        await api.setPip(true);
+        if (document.pictureInPictureElement) return true;
+      } catch {
+        // fall through to direct video.requestPictureInPicture()
+      }
+    }
+
+    const videoEl = this._findVideoElement();
+    if (videoEl && typeof videoEl.requestPictureInPicture === "function") {
+      try {
+        await videoEl.requestPictureInPicture();
+        return Boolean(document.pictureInPictureElement);
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  async exitNativePictureInPicture() {
+    const api = this.getVideoAPI();
+    if (api && typeof api.setPip === "function") {
+      try {
+        await api.setPip(false);
+        return true;
+      } catch {
+        // fall through
+      }
+    }
+    if (document.pictureInPictureElement && typeof document.exitPictureInPicture === "function") {
+      try {
+        await document.exitPictureInPicture();
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
   }
 
   getPlayerState() {
@@ -1595,6 +2279,7 @@ class SpotifyBridge {
         .then((v) => {
           if (typeof v === "number") this._volume = v;
           else if (typeof v?.volume === "number") this._volume = v.volume;
+          if (this._volume > 0.005) this._lastNonZeroVolume = this._volume;
         })
         .catch(() => {});
     }
@@ -1645,40 +2330,101 @@ class SpotifyBridge {
         }
       }
     }
-    const body = contextUri.includes(":track:")
-      ? { uris: [contextUri] }
-      : { context_uri: contextUri, ...(trackUri ? { offset: { uri: trackUri } } : {}) };
+    const body =
+      contextUri.includes(":track:") ||
+      contextUri.includes(":episode:") ||
+      contextUri.includes(":chapter:")
+        ? { uris: [contextUri] }
+        : { context_uri: contextUri, ...(trackUri ? { offset: { uri: trackUri } } : {}) };
     if (typeof shuffle === "boolean") await this.setShuffle(shuffle).catch(() => {});
     await this.webApi("/me/player/play", { method: "PUT", body: JSON.stringify(body) });
   }
 
   async playTrackList(uris, startIndex = 0) {
     if (!uris.length) return;
+    const safeIdx = Math.min(Math.max(0, Number(startIndex) || 0), uris.length - 1);
+    const targetUri = uris[safeIdx];
     if (this.playerAPI && typeof this.playerAPI.play === "function") {
       try {
         await this.playerAPI.play(
           { pages: [{ items: uris.map((uri) => ({ uri })) }] },
           {},
-          { skipTo: { index: startIndex } }
+          { skipTo: { index: safeIdx } }
         );
         return;
       } catch {
-        // fall through
+        // fall through to direct single-track play via native PlayerAPI
+      }
+      if (targetUri) {
+        try {
+          await this.playerAPI.play({ uri: targetUri }, {});
+          return;
+        } catch {
+          // fall through to Web API
+        }
       }
     }
     await this.webApi("/me/player/play", {
       method: "PUT",
-      body: JSON.stringify({ uris, offset: { position: startIndex } }),
+      body: JSON.stringify({ uris, offset: { position: safeIdx } }),
     });
+  }
+
+  async playArtistTrack(artistUri, uris, startIndex = 0) {
+    const safeIdx = Math.min(Math.max(0, Number(startIndex) || 0), Math.max(0, uris.length - 1));
+    const targetUri = uris[safeIdx];
+    if (
+      artistUri &&
+      targetUri &&
+      this.playerAPI &&
+      typeof this.playerAPI.play === "function"
+    ) {
+      try {
+        await this.playerAPI.play({ uri: artistUri }, {}, { skipTo: { uri: targetUri } });
+        return;
+      } catch {
+        // fall through to track list playback
+      }
+    }
+    return this.playTrackList(uris, safeIdx);
+  }
+
+  async pause() {
+    let res;
+    if (this.playerAPI && typeof this.playerAPI.pause === "function") {
+      res = await this.playerAPI.pause();
+    } else {
+      res = await this.webApi("/me/player/pause", { method: "PUT" });
+    }
+    this._emitPlayerState();
+    setTimeout(() => this._emitPlayerState(), 150);
+    return res;
   }
 
   async togglePlay() {
     const st = this.getPlayerState();
+    const isPaused = !st || Boolean(st.isPaused);
+    let res;
+    let handled = false;
     if (this.playerAPI) {
-      if (st?.isPaused && typeof this.playerAPI.resume === "function") return this.playerAPI.resume();
-      if (!st?.isPaused && typeof this.playerAPI.pause === "function") return this.playerAPI.pause();
+      try {
+        if (isPaused && typeof this.playerAPI.resume === "function") {
+          res = await this.playerAPI.resume();
+          handled = true;
+        } else if (!isPaused && typeof this.playerAPI.pause === "function") {
+          res = await this.playerAPI.pause();
+          handled = true;
+        }
+      } catch {
+        handled = false;
+      }
     }
-    await this.webApi(st?.isPaused ? "/me/player/play" : "/me/player/pause", { method: "PUT" });
+    if (!handled) {
+      res = await this.webApi(isPaused ? "/me/player/play" : "/me/player/pause", { method: "PUT" });
+    }
+    this._emitPlayerState();
+    setTimeout(() => this._emitPlayerState(), 150);
+    return res;
   }
 
   async next() {
@@ -1695,6 +2441,48 @@ class SpotifyBridge {
     const clamped = Math.max(0, Math.round(ms));
     if (this.playerAPI?.seekTo) return this.playerAPI.seekTo(clamped);
     await this.webApi(`/me/player/seek?position_ms=${clamped}`, { method: "PUT" });
+  }
+
+  async skipBy(deltaMs) {
+    const st = this.getPlayerState();
+    const cur = st?.position || 0;
+    const dur = st?.duration || 0;
+    const target = dur > 0 ? Math.max(0, Math.min(dur, cur + deltaMs)) : Math.max(0, cur + deltaMs);
+    return this.seek(target);
+  }
+
+  async setPlaybackSpeed(speed) {
+    const clamped = Math.max(0.5, Math.min(3.0, Math.round(Number(speed) * 100) / 100));
+    if (!Number.isFinite(clamped)) return;
+    this._playbackSpeed = clamped;
+    let applied = false;
+    try {
+      if (typeof this.playerAPI?.setSpeed === "function") {
+        await this.playerAPI.setSpeed(clamped);
+        applied = true;
+      } else if (typeof this.playerAPI?.setPlaybackSpeed === "function") {
+        await this.playerAPI.setPlaybackSpeed(clamped);
+        applied = true;
+      } else if (typeof this.playbackAPI?.setSpeed === "function") {
+        await this.playbackAPI.setSpeed(clamped);
+        applied = true;
+      } else if (typeof this.playbackAPI?.setPlaybackSpeed === "function") {
+        await this.playbackAPI.setPlaybackSpeed(clamped);
+        applied = true;
+      }
+    } catch {
+      // fall back to media element playbackRate below
+    }
+    if (!applied) {
+      try {
+        document.querySelectorAll("audio, video").forEach((el) => {
+          if (typeof el.playbackRate === "number") el.playbackRate = clamped;
+        });
+      } catch {
+        // ignore
+      }
+    }
+    this._emitPlayerState();
   }
 
   async setShuffle(enabled) {
@@ -1718,6 +2506,7 @@ class SpotifyBridge {
   async setVolume(val) {
     const v = Math.max(0, Math.min(1, Number(val)));
     this._volume = v;
+    if (v > 0.005) this._lastNonZeroVolume = v;
     if (this.playbackAPI?.setVolume) {
       await this.playbackAPI.setVolume(v);
       this._emitPlayerState();
@@ -1727,14 +2516,140 @@ class SpotifyBridge {
     this._emitPlayerState();
   }
 
-  // ---------- Home: Followed Artist Releases + Genre-Tailored Picks ----------
+  async toggleMute() {
+    const cur = this._volume ?? 1;
+    if (cur > 0.005) {
+      this._lastNonZeroVolume = cur;
+      return this.setVolume(0);
+    }
+    const restore = this._lastNonZeroVolume && this._lastNonZeroVolume > 0.05 ? this._lastNonZeroVolume : 0.7;
+    return this.setVolume(restore);
+  }
+
+  async adjustVolume(delta) {
+    const cur = this._volume ?? 1;
+    return this.setVolume(cur + delta);
+  }
+
+  // ---------- Home: Relevant New Releases, Episodes, and Cross-Category Picks ----------
 
   async getHomeData() {
-    const [followedReleases, genreReleases] = await Promise.all([
+    const [followedReleases, newEpisodes, freshPicks] = await Promise.all([
       this._fetchFollowedReleases().catch(() => []),
-      this._fetchGenreTailoredReleases().catch(() => []),
+      this._fetchNewEpisodes().catch(() => []),
+      this._fetchFreshPicks().catch(() => []),
     ]);
-    return { followedReleases, genreReleases };
+    return { followedReleases, newEpisodes, freshPicks, genreReleases: freshPicks };
+  }
+
+  _parseWhatsNewEpisodes(wn) {
+    const items = wn?.items || wn?.whatsNewFeedItems?.items || [];
+    const out = [];
+    const seen = new Set();
+    for (const it of items) {
+      const content = it?.content;
+      const d = content?.data || content;
+      if (!d) continue;
+      const typeName = d.__typename || "";
+      const uri = d.uri || it.uri || "";
+      const isEp =
+        content?.__typename === "EpisodeOrChapterResponseWrapper" ||
+        typeName === "Episode" ||
+        typeName === "PodcastEpisode" ||
+        uri.includes(":episode:");
+      if (!isEp || !uri || seen.has(uri)) continue;
+      seen.add(uri);
+      const showObj = d.podcastV2?.data || d.podcast || d.show || {};
+      const showName = showObj.name || d.publisher?.name || "";
+      const showUri = showObj.uri || "";
+      const dateRaw =
+        d.releaseDate?.isoString ||
+        d.date?.isoString ||
+        it.date?.isoString ||
+        it.timestamp?.isoString ||
+        "";
+      out.push({
+        uri,
+        showUri,
+        title: d.name || "",
+        subtitle: showName,
+        type: "episode",
+        category: "podcast",
+        date: dateRaw,
+        durationMs: d.duration?.totalMilliseconds || d.durationMs || 0,
+        image: resolveFirstImage(
+          d.coverArt?.sources,
+          showObj.coverArt?.sources,
+          d.images?.items?.[0]?.sources,
+          d.images
+        ),
+      });
+    }
+    return out;
+  }
+
+  async _fetchNewEpisodes() {
+    // 1. Live captured What's New feed
+    const cached = window.__toddifyNet?.lastWhatsNewEpisodesData || window.__toddifyNet?.lastWhatsNewData;
+    if (cached?.items?.length) {
+      const parsed = this._parseWhatsNewEpisodes(cached);
+      if (parsed.length) return parsed.slice(0, 18);
+    }
+
+    // 2. Spotify's internal What's New GraphQL doc for episodes
+    const wnDoc = this._findWhatsNewDoc();
+    if (wnDoc) {
+      try {
+        const data = await this._execPathfinderDoc(wnDoc, {
+          offset: 0,
+          limit: 30,
+          onlyUnPlayedItems: false,
+          includedContentTypes: ["EPISODE"],
+          includeEpisodeContentRatingsV2: false,
+        });
+        const parsed = this._parseWhatsNewEpisodes(data?.whatsNewFeedItems || data);
+        if (parsed.length) {
+          if (window.__toddifyNet && data?.whatsNewFeedItems) {
+            window.__toddifyNet.lastWhatsNewEpisodesData = data.whatsNewFeedItems;
+          }
+          return parsed.slice(0, 18);
+        }
+      } catch {
+        // fall through to unfiltered home shelves
+      }
+    }
+
+    // 3. Fallback: extract episodes from unfiltered Home feed shelves
+    const home = await this._getRawHome({ facet: "" });
+    const sections = home?.sectionContainer?.sections?.items || [];
+    const out = [];
+    const seen = new Set();
+    for (const sec of sections) {
+      const secTitle = String(sec?.data?.title?.text || sec?.data?.title?.transformedLabel || "");
+      for (const entry of sec?.sectionItems?.items || []) {
+        const d = entry?.content?.data || entry?.content;
+        if (!d) continue;
+        const typeName = d.__typename || "";
+        const uri = d.uri || entry?.uri || "";
+        if (!uri || seen.has(uri)) continue;
+        if (typeName !== "Episode" && typeName !== "PodcastEpisode" && !uri.includes(":episode:")) continue;
+        seen.add(uri);
+        const showObj = d.podcastV2?.data || d.podcast || d.show || {};
+        out.push({
+          uri,
+          showUri: showObj.uri || "",
+          title: d.name || "",
+          subtitle: showObj.name || secTitle || "Podcast",
+          type: "episode",
+          category: "podcast",
+          date: d.releaseDate?.isoString || "",
+          durationMs: d.duration?.totalMilliseconds || 0,
+          image: resolveFirstImage(d.coverArt?.sources, showObj.coverArt?.sources, d.images),
+        });
+        if (out.length >= 18) return out;
+      }
+    }
+    return out;
   }
 
   _parseWhatsNew(wn) {
@@ -1974,7 +2889,7 @@ class SpotifyBridge {
 
   async _fetchFollowedReleases() {
     // 1. Live captured What's New feed from early-hook.js
-    const cached = window.__toddifyNet?.lastWhatsNewData;
+    const cached = window.__toddifyNet?.lastWhatsNewAlbumsData || window.__toddifyNet?.lastWhatsNewData;
     if (cached?.items?.length) {
       const parsed = this._parseWhatsNew(cached);
       if (parsed.length) return parsed.slice(0, 30);
@@ -1995,7 +2910,11 @@ class SpotifyBridge {
           const parsed = this._parseWhatsNew(data?.whatsNewFeedItems || data);
           if (parsed.length) {
             if (window.__toddifyNet && data?.whatsNewFeedItems) {
-              window.__toddifyNet.lastWhatsNewData = data.whatsNewFeedItems;
+              if (contentTypes.length === 1 && contentTypes[0] === "ALBUM") {
+                window.__toddifyNet.lastWhatsNewAlbumsData = data.whatsNewFeedItems;
+              } else {
+                window.__toddifyNet.lastWhatsNewData = data.whatsNewFeedItems;
+              }
             }
             return parsed.slice(0, 30);
           }
@@ -2041,119 +2960,199 @@ class SpotifyBridge {
     return this._extractReleasesFromHomeSections(home, { followingFeed: false }).slice(0, 24);
   }
 
-  async _getRawHome() {
-    if (window.__toddifyNet?.lastHomeData) return window.__toddifyNet.lastHomeData;
+  async _getRawHome({ facet = "" } = {}) {
+    const cacheKey = facet === "music-chip" ? "lastHomeMusicData" : "lastHomeData";
+    if (window.__toddifyNet?.[cacheKey]) return window.__toddifyNet[cacheKey];
     try {
       const data = await this.pathfinder("home", {
         timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "America/Los_Angeles",
         sp_t: "",
-        facet: "music-chip",
+        facet,
         sectionItemsLimit: 12,
       });
       if (data?.home) {
-        if (window.__toddifyNet) window.__toddifyNet.lastHomeData = data.home;
+        if (window.__toddifyNet) window.__toddifyNet[cacheKey] = data.home;
         return data.home;
       }
     } catch {
       // ignore
     }
-    return null;
+    return window.__toddifyNet?.lastHomeData || null;
   }
 
-  async _fetchGenreTailoredReleases() {
-    const home = await this._getRawHome();
-    const picked = [];
-    const seen = new Set();
-    const sections = home?.sectionContainer?.sections?.items || [];
+  async _fetchFreshPicks() {
+    const [allHome, musicHome] = await Promise.all([
+      this._getRawHome({ facet: "" }),
+      this._getRawHome({ facet: "music-chip" }),
+    ]);
 
-    const musicShelfPriority = (title) => {
+    const shelfPriority = (title) => {
       const t = String(title || "").toLowerCase();
-      if (/podcast|episode|audiobook|show|merch|concert|live event|recently played|jump back/.test(t)) return -1;
-      if (/new release|fresh|just dropped|release radar|out now/.test(t)) return 3;
-      if (/recommended|for you|daily mix|discover|mix|more like|because you|based on|made for/.test(t)) return 2;
+      if (/merch|concert|live event|recently played|jump back/.test(t)) return -1;
+      if (/new release|fresh|just dropped|release radar|out now|new episode|new audiobook|latest|discover weekly/.test(t)) return 3;
+      if (/recommended|for you|daily mix|discover|mix|more like|because you|based on|made for|episodes|podcasts|audiobooks/.test(t)) return 2;
       return 1;
     };
 
-    const rankedSections = sections
+    const rawSections = [
+      ...(allHome?.sectionContainer?.sections?.items || []),
+      ...(musicHome?.sectionContainer?.sections?.items || []),
+    ];
+
+    const rankedSections = rawSections
       .map((sec) => ({
         title: sec?.data?.title?.text || sec?.data?.title?.transformedLabel || "",
-        score: musicShelfPriority(sec?.data?.title?.text || ""),
+        score: shelfPriority(sec?.data?.title?.text || sec?.data?.title?.transformedLabel || ""),
         items: sec?.sectionItems?.items || [],
       }))
       .filter((s) => s.score > 0 && s.items.length > 0)
       .sort((a, b) => b.score - a.score);
+
+    const byCategory = { music: [], podcast: [], audiobook: [] };
+    const seen = new Set();
 
     for (const sec of rankedSections) {
       for (const entry of sec.items) {
         const d = entry?.content?.data;
         if (!d) continue;
         const typeName = d.__typename || "";
-        if (!["Album", "Playlist", "Artist"].includes(typeName)) continue;
         const uri = d.uri || entry.uri || "";
         if (!uri || seen.has(uri)) continue;
+        const uType = uriType(uri);
+
+        let category = null;
+        let kind = "";
+        if (uType === "audiobook" || typeName === "Audiobook" || typeName === "Chapter") {
+          category = "audiobook";
+          kind = "audiobook";
+        } else if (
+          uType === "podcast" ||
+          typeName === "Podcast" ||
+          typeName === "Show" ||
+          typeName === "Episode" ||
+          typeName === "PodcastEpisode"
+        ) {
+          category = "podcast";
+          kind = typeName === "Episode" || typeName === "PodcastEpisode" || uri.includes(":episode:") ? "episode" : "podcast";
+        } else if (["Album", "Playlist", "Artist"].includes(typeName)) {
+          category = "music";
+          kind = isRadioEntity(uri, d.name || d.profile?.name || "") ? "radio" : typeName.toLowerCase();
+        } else {
+          continue;
+        }
+
+        const cap = category === "music" ? 18 : 10;
+        if (byCategory[category].length >= cap) continue;
         seen.add(uri);
+
         const title = d.name || d.profile?.name || "";
-        const artist =
+        const showObj = d.podcastV2?.data || d.podcast || d.show || {};
+        const subtitle =
           (d.artists?.items || []).map((a) => a?.profile?.name || a?.name).filter(Boolean).join(", ") ||
+          (d.authors || []).map((a) => a?.name).filter(Boolean).join(", ") ||
+          showObj.name ||
+          d.publisher?.name ||
           d.description ||
           sec.title;
-        picked.push({
+
+        byCategory[category].push({
           uri,
+          showUri: showObj.uri || "",
           title,
-          subtitle: artist.replace(/<[^>]+>/g, "").slice(0, 90),
+          subtitle: String(subtitle || "").replace(/<[^>]+>/g, "").slice(0, 90),
           reason: sec.title,
-          kind: isRadioEntity(uri, title) ? "radio" : typeName.toLowerCase(),
-          image: resolveImageUrl(
-            d.coverArt?.sources || d.images?.items?.[0]?.sources || d.visuals?.avatarImage?.sources
+          kind,
+          category,
+          date: d.releaseDate?.isoString || d.date?.isoString || "",
+          image: resolveFirstImage(
+            d.coverArt?.sources,
+            showObj.coverArt?.sources,
+            d.images?.items?.[0]?.sources,
+            d.visuals?.avatarImage?.sources
           ),
         });
-        if (picked.length >= 24) break;
       }
-      if (picked.length >= 24) break;
     }
 
-    return picked;
+    // Interleave slightly so podcasts and audiobooks appear alongside music in the "All" view
+    const merged = [];
+    const buckets = [byCategory.music, byCategory.podcast, byCategory.audiobook];
+    const maxLen = Math.max(...buckets.map((b) => b.length));
+    for (let i = 0; i < maxLen; i++) {
+      for (const b of buckets) {
+        if (b[i]) merged.push(b[i]);
+      }
+    }
+    return merged.slice(0, 32);
   }
 
   // ---------- Recents (Playlists, Radio, Albums, Artists) ----------
 
-  async getRecents() {
+  async getRecents({ hidePodcasts = true, hideAudiobooks = true } = {}) {
     if (!this.recentsAPI || !this.recentlyPlayedAPI || !this.libraryAPI || !this.cosmos) {
       this._hydrateFromRegistryAndPlatform();
     }
+    const includeSpoken = !hidePodcasts || !hideAudiobooks;
     const items = [];
     const seen = new Set();
 
-    const pushItem = ({ uri, title, subtitle, image, timestamp, type }) => {
-      if (!uri || seen.has(uri)) return;
-      if (
-        uri.includes(":episode:") ||
-        uri.includes(":show:") ||
-        uri.includes(":audiobook:") ||
-        uri.includes(":chapter:") ||
-        uri.includes(":collection")
-      ) {
+    const normalizeArtists = (raw) => {
+      const arr = Array.isArray(raw?.items) ? raw.items : Array.isArray(raw) ? raw : [];
+      return arr
+        .map((a) => ({
+          name: a?.profile?.name || a?.name || "",
+          uri: a?.uri || a?.link || "",
+        }))
+        .filter((a) => a.name);
+    };
+
+    const pushItem = ({ uri, title, subtitle, image, timestamp, type, artistUri = "", artists = null }) => {
+      if (!uri || uri.includes(":collection")) return;
+      if (seen.has(uri)) {
+        if (artistUri || (Array.isArray(artists) && artists.some((a) => a?.uri))) {
+          const existing = items.find((it) => it.uri === uri);
+          if (existing && !existing.artistUri && !(Array.isArray(existing.artists) && existing.artists.some((a) => a?.uri))) {
+            if (artistUri) existing.artistUri = artistUri;
+            if (Array.isArray(artists) && artists.length) existing.artists = artists;
+          }
+        }
         return;
       }
       const baseType = type || uriType(uri);
+      if (baseType === "podcast" && hidePodcasts) return;
+      if (baseType === "audiobook" && hideAudiobooks) return;
+      if (
+        hidePodcasts &&
+        baseType !== "audiobook" &&
+        (uri.includes(":episode:") || uri.includes(":show:"))
+      ) {
+        return;
+      }
+      if (hideAudiobooks && (uri.includes(":audiobook:") || uri.includes(":chapter:"))) {
+        return;
+      }
       if (baseType === "unknown" || baseType === "browse" || baseType === "track") return;
       seen.add(uri);
       const finalType = isRadioEntity(uri, title, subtitle) ? "radio" : baseType;
-      items.push({
+      const item = {
         uri,
         title: title || uriToId(uri),
         subtitle: subtitle || "",
         image: resolveImageUrl(image),
         timestamp: timestamp || 0,
         type: finalType,
-      });
+      };
+      if (artistUri) item.artistUri = artistUri;
+      if (Array.isArray(artists) && artists.length) item.artists = artists;
+      items.push(item);
     };
 
     const extractTrackEntities = (track, timestamp = 0) => {
       if (!track || typeof track !== "object") return;
       const alb = track.album || track.albumOfTrack;
-      const artists = track.artists?.items || track.artists || [];
-      const artistNames = artists.map((a) => a?.profile?.name || a?.name).filter(Boolean).join(", ");
+      const artists = normalizeArtists(track.artists || alb?.artists);
+      const artistNames = artists.map((a) => a.name).join(", ");
+      const artistUri = artists.find((a) => a.uri)?.uri || "";
       const albImg = resolveFirstImage(alb?.images, alb?.coverArt?.sources, track.images);
       if (alb?.uri && alb.uri.includes(":album:")) {
         pushItem({
@@ -2163,55 +3162,86 @@ class SpotifyBridge {
           image: albImg,
           timestamp,
           type: "album",
-        });
-      }
-      const primaryArtist = artists[0];
-      if (primaryArtist?.uri && primaryArtist.uri.includes(":artist:")) {
-        pushItem({
-          uri: primaryArtist.uri,
-          title: primaryArtist.profile?.name || primaryArtist.name || "",
-          subtitle: "Artist",
-          image: resolveFirstImage(
-            primaryArtist.images,
-            primaryArtist.visuals?.avatarImage?.sources,
-            albImg
-          ),
-          timestamp,
-          type: "artist",
+          artistUri,
+          artists,
         });
       }
     };
 
     const extractEntry = (entry) => {
-      if (!entry || typeof entry !== "object") return;
+      if (!entry || typeof entry !== "object") return false;
       const ent = entry.item || entry.entity || entry.content?.data || entry;
-      const uri = ent?.uri || entry?.uri || "";
+      const rawUri = ent?.uri || entry?.uri || "";
       const ts = entry?.timestamp || entry?.addedAt?.timestamp || entry?.addedAt || entry?.lastPlayedTime || 0;
-      if (uri && uri.includes(":track:")) {
+      if (rawUri && rawUri.includes(":track:")) {
         extractTrackEntities(ent, ts);
-        return;
+        return false;
       }
-      if (!uri) return;
-      const title = ent?.name || ent?.title || ent?.profile?.name || entry?.name || "";
+      if (!rawUri) return false;
+      let targetEnt = ent;
+      let uri = rawUri;
+      if (includeSpoken && (rawUri.includes(":episode:") || rawUri.includes(":chapter:"))) {
+        const parent =
+          ent?.show ||
+          ent?.audiobook ||
+          ent?.podcastV2?.data ||
+          entry?.show ||
+          entry?.audiobook ||
+          null;
+        if (parent?.uri) {
+          targetEnt = parent;
+          uri = parent.uri;
+        }
+      }
+      const isAudiobook =
+        uri.includes(":audiobook:") ||
+        uri.includes(":chapter:") ||
+        targetEnt?.type === "audiobook" ||
+        targetEnt?.__typename === "Audiobook" ||
+        targetEnt?.mediaType === "audiobook" ||
+        Boolean(targetEnt?.authors?.length);
+      const explicitType = isAudiobook
+        ? "audiobook"
+        : uri.includes(":show:") || uri.includes(":episode:") || targetEnt?.__typename === "Podcast"
+          ? "podcast"
+          : "";
+      const title = targetEnt?.name || targetEnt?.title || targetEnt?.profile?.name || entry?.name || "";
+      const authorsText = Array.isArray(targetEnt?.authors)
+        ? targetEnt.authors.map((a) => a?.name || a).filter(Boolean).join(", ")
+        : "";
+      const publisherText =
+        targetEnt?.publisher?.name ||
+        (typeof targetEnt?.publisher === "string" ? targetEnt.publisher : "") ||
+        entry?.publisher?.name ||
+        (typeof entry?.publisher === "string" ? entry.publisher : "") ||
+        "";
+      const artists = normalizeArtists(targetEnt?.artists || entry?.artists);
+      const artistUri =
+        artists.find((a) => a.uri)?.uri ||
+        targetEnt?.artistUri ||
+        targetEnt?.artist?.uri ||
+        "";
       const subtitle =
-        ent?.owner?.displayName ||
-        ent?.owner?.name ||
-        ent?.ownerV2?.data?.name ||
-        (ent?.artists?.items || ent?.artists || [])
-          .map((a) => a?.profile?.name || a?.name)
-          .filter(Boolean)
-          .join(", ") ||
-        ent?.subtitle ||
+        authorsText ||
+        publisherText ||
+        targetEnt?.owner?.displayName ||
+        targetEnt?.owner?.name ||
+        targetEnt?.ownerV2?.data?.name ||
+        artists.map((a) => a.name).join(", ") ||
+        targetEnt?.subtitle ||
         "";
       const image = resolveFirstImage(
-        ent?.images?.items?.[0]?.sources,
-        ent?.images,
+        targetEnt?.images?.items?.[0]?.sources,
+        targetEnt?.images,
+        targetEnt?.coverArt?.sources,
+        targetEnt?.visuals?.avatarImage?.sources,
+        targetEnt?.imageUri,
         ent?.coverArt?.sources,
-        ent?.visuals?.avatarImage?.sources,
-        ent?.imageUri,
+        ent?.images,
         entry?.images
       );
-      pushItem({ uri, title, subtitle, image, timestamp: ts });
+      pushItem({ uri, title, subtitle, image, timestamp: ts, type: explicitType, artistUri, artists });
+      return !uri.includes(":collection");
     };
 
     // 1. Spotify's native RecentlyPlayedAPI (exact contexts: Playlists, Radio, Albums, Artists!)
@@ -2225,22 +3255,22 @@ class SpotifyBridge {
       }
     }
 
-    // 2. Spotify's native RecentsAPI (listening & saved history, including nested group children)
+    // 2. Spotify's native RecentsAPI (listening & saved history; keep context groups intact without exploding child tracks)
     if (this.recentsAPI && typeof this.recentsAPI.getContents === "function") {
       try {
         const res = await this.recentsAPI.getContents(0, 100, [], true);
         const list = res?.items?.items || res?.items || res?.groups || [];
         for (const entry of list) {
-          extractEntry(entry);
+          const entryIsContext = extractEntry(entry);
           if (Array.isArray(entry?.groups)) {
             for (const g of entry.groups) {
-              extractEntry(g);
-              if (Array.isArray(g?.children)) {
+              const groupIsContext = extractEntry(g);
+              if (!groupIsContext && Array.isArray(g?.children)) {
                 for (const ch of g.children) extractEntry(ch);
               }
             }
           }
-          if (Array.isArray(entry?.children)) {
+          if (!entryIsContext && Array.isArray(entry?.children)) {
             for (const ch of entry.children) extractEntry(ch);
           }
         }
@@ -2279,6 +3309,7 @@ class SpotifyBridge {
         const isRecentShelf =
           isShortcuts ||
           /recent|jump back|listen again|your top mixes|your mixes|favorite artists|your artists|radio/.test(secTitle) ||
+          (includeSpoken && /your shows|continue listening|your episodes/.test(secTitle)) ||
           sec.uri === "spotify:section:0JQ5DAqbMKFHOzuVTgTizF";
         if (!isRecentShelf) continue;
         for (const entry of sec?.sectionItems?.items || []) {
@@ -2287,10 +3318,9 @@ class SpotifyBridge {
       }
     }
 
-    // 6. Single lightweight Web API call ONLY if albums or artists are still sparse (1 call max, no fan-out!)
+    // 6. Single lightweight Web API call ONLY if recents or albums are still sparse (1 call max, no fan-out!)
     const albumCount = items.filter((i) => i.type === "album").length;
-    const artistCount = items.filter((i) => i.type === "artist").length;
-    if (items.length < 10 || albumCount < 3 || artistCount < 3) {
+    if (hidePodcasts && hideAudiobooks && (items.length < 10 || albumCount < 3)) {
       try {
         const recent = await this.webApi("/me/player/recently-played?limit=50");
         for (const entry of recent?.items || []) {
@@ -2303,6 +3333,417 @@ class SpotifyBridge {
     }
 
     return items;
+  }
+
+  async getLibrary() {
+    if (!this.libraryAPI || !this.rootlistAPI) {
+      this._hydrateFromRegistryAndPlatform();
+    }
+    const items = [];
+    const seen = new Set();
+
+    const pushItem = ({ uri, title, subtitle, image, timestamp, type, folderUri = "", folderName = "", itemCount = 0, folderItems = null }) => {
+      if (!uri || seen.has(uri)) return;
+      if (
+        uri.includes(":collection") ||
+        uri.includes(":episode:") ||
+        uri.includes(":show:") ||
+        uri.includes(":audiobook:") ||
+        uri.includes(":chapter:") ||
+        uri.includes(":track:")
+      ) {
+        return;
+      }
+      const baseType = type || uriType(uri);
+      if (baseType !== "album" && baseType !== "playlist" && baseType !== "artist" && baseType !== "folder") return;
+      seen.add(uri);
+      const obj = {
+        uri,
+        title: title || uriToId(uri),
+        subtitle: subtitle || (baseType === "artist" ? "Artist" : ""),
+        image: resolveImageUrl(image),
+        timestamp: timestamp || 0,
+        type: baseType,
+      };
+      if (folderUri) obj.folderUri = folderUri;
+      if (folderName) obj.folderName = folderName;
+      if (baseType === "folder") {
+        obj.itemCount = itemCount;
+        obj.folderItems = Array.isArray(folderItems) ? folderItems : [];
+      }
+      items.push(obj);
+    };
+
+    const extractEntry = (entry, fallbackType = "", folderCtx = null) => {
+      if (!entry || typeof entry !== "object") return;
+      if (entry.type === "folder" && Array.isArray(entry.items)) {
+        const fUri = entry.uri || `spotify:folder:${entry.name || items.length}`;
+        const fName = entry.name || entry.title || "Folder";
+        const fTs =
+          entry?.addedAt?.timestamp ||
+          (typeof entry?.addedAt === "number" ? entry.addedAt : Date.parse(entry?.addedAt || entry?.added_at || "")) ||
+          entry?.timestamp ||
+          0;
+        const startIdx = items.length;
+        for (const child of entry.items) {
+          extractEntry(child, fallbackType || "playlist", { uri: fUri, name: fName });
+        }
+        const childUris = items.slice(startIdx).map((it) => it.uri);
+        const firstImg = items.slice(startIdx).find((it) => it.image)?.image || "";
+        pushItem({
+          uri: fUri,
+          title: fName,
+          subtitle: `${childUris.length} ${childUris.length === 1 ? "playlist" : "playlists"}`,
+          image: firstImg,
+          timestamp: Number.isFinite(fTs) ? fTs : 0,
+          type: "folder",
+          itemCount: childUris.length,
+          folderItems: childUris,
+        });
+        return;
+      }
+      const ent =
+        entry.album ||
+        entry.playlist ||
+        entry.artist ||
+        entry.item ||
+        entry.entity ||
+        entry.content?.data ||
+        entry;
+      const uri = ent?.uri || entry?.uri || entry?.link || "";
+      if (!uri || uri.includes(":collection")) return;
+      const kind = fallbackType || uriType(uri);
+      if (kind !== "album" && kind !== "playlist" && kind !== "artist") return;
+      const ts =
+        entry?.addedAt?.timestamp ||
+        (typeof entry?.addedAt === "number" ? entry.addedAt : Date.parse(entry?.addedAt || entry?.added_at || "")) ||
+        entry?.timestamp ||
+        0;
+      const title = ent?.name || ent?.title || ent?.profile?.name || entry?.name || "";
+      let subtitle = "";
+      if (kind === "album") {
+        subtitle =
+          (ent?.artists?.items || ent?.artists || [])
+            .map((a) => a?.profile?.name || a?.name)
+            .filter(Boolean)
+            .join(", ") ||
+          ent?.subtitle ||
+          "";
+      } else if (kind === "playlist") {
+        subtitle =
+          ent?.owner?.displayName ||
+          ent?.owner?.name ||
+          ent?.owner?.display_name ||
+          ent?.ownerV2?.data?.name ||
+          entry?.owner?.displayName ||
+          entry?.owner?.name ||
+          "";
+      }
+      const image = resolveFirstImage(
+        ent?.images?.items?.[0]?.sources,
+        ent?.images,
+        ent?.coverArt?.sources,
+        ent?.visuals?.avatarImage?.sources,
+        ent?.imageUri,
+        ent?.picture,
+        entry?.images
+      );
+      pushItem({
+        uri,
+        title,
+        subtitle,
+        image,
+        timestamp: Number.isFinite(ts) ? ts : 0,
+        type: kind,
+        folderUri: folderCtx?.uri || "",
+        folderName: folderCtx?.name || "",
+      });
+    };
+
+    if (this.libraryAPI && typeof this.libraryAPI.getContents === "function") {
+      try {
+        for (let offset = 0; offset < 10000; offset += 200) {
+          const res = await this.libraryAPI.getContents({ offset, limit: 200 });
+          const batch = res?.items || [];
+          for (const it of batch) extractEntry(it);
+          const total = Number(res?.totalLength ?? res?.unfilteredTotalLength ?? 0);
+          if (batch.length < 200 || (total > 0 && offset + batch.length >= total)) break;
+        }
+      } catch {
+        // fall through
+      }
+
+      if (typeof this.libraryAPI.getContentsPrimaryFilterId === "function") {
+        for (const kind of ["album", "playlist", "artist"]) {
+          if (items.some((i) => i.type === kind)) continue;
+          try {
+            const filterId = this.libraryAPI.getContentsPrimaryFilterId(kind);
+            if (!filterId) continue;
+            const res = await this.libraryAPI.getContents({
+              offset: 0,
+              limit: 200,
+              filters: [filterId],
+            });
+            for (const it of res?.items || []) extractEntry(it, kind);
+          } catch {
+            // fall through
+          }
+        }
+      }
+    }
+
+    const hasAlbums = () => items.some((i) => i.type === "album");
+    const hasPlaylists = () => items.some((i) => i.type === "playlist");
+    const hasArtists = () => items.some((i) => i.type === "artist");
+
+    if (!hasPlaylists() && this.rootlistAPI && typeof this.rootlistAPI.getContents === "function") {
+      try {
+        const res = await this.rootlistAPI.getContents({ limit: 5000 });
+        for (const it of res?.items || []) extractEntry(it, "playlist");
+      } catch {
+        // ignore
+      }
+    }
+
+    if (!hasAlbums() && this.libraryAPI && typeof this.libraryAPI.getAlbums === "function") {
+      try {
+        const res = await this.libraryAPI.getAlbums({ offset: 0, limit: 200 });
+        for (const it of res?.items || []) extractEntry(it, "album");
+      } catch {
+        // ignore
+      }
+    }
+
+    if (!hasArtists() && this.libraryAPI && typeof this.libraryAPI.getArtists === "function") {
+      try {
+        const res = await this.libraryAPI.getArtists({ offset: 0, limit: 200 });
+        for (const it of res?.items || []) extractEntry(it, "artist");
+      } catch {
+        // ignore
+      }
+    }
+
+    if (!hasAlbums()) {
+      try {
+        const res = await this.webApi("/me/albums?limit=50");
+        for (const it of res?.items || []) extractEntry(it, "album");
+      } catch {
+        // silent
+      }
+    }
+
+    if (!hasPlaylists()) {
+      try {
+        const res = await this.webApi("/me/playlists?limit=50");
+        for (const it of res?.items || []) extractEntry(it, "playlist");
+      } catch {
+        // silent
+      }
+    }
+
+    if (!hasArtists()) {
+      try {
+        const res = await this.webApi("/me/following?type=artist&limit=50");
+        for (const it of res?.artists?.items || []) extractEntry(it, "artist");
+      } catch {
+        // silent
+      }
+    }
+
+    return items;
+  }
+
+  async getSpokenLibrary() {
+    if (!this.libraryAPI) {
+      this._hydrateFromRegistryAndPlatform();
+    }
+    const items = [];
+    const seen = new Set();
+
+    const pushItem = ({ uri, title, subtitle, image, timestamp, type }) => {
+      if (!uri || seen.has(uri)) return;
+      const baseType = type || uriType(uri);
+      if (baseType !== "podcast" && baseType !== "audiobook") return;
+      if (uri.includes(":episode:") || uri.includes(":chapter:")) return;
+      seen.add(uri);
+      items.push({
+        uri,
+        title: title || uriToId(uri),
+        subtitle: subtitle || (baseType === "audiobook" ? "Audiobook" : "Podcast"),
+        image: resolveImageUrl(image),
+        timestamp: timestamp || 0,
+        type: baseType,
+      });
+    };
+
+    const extractEntry = (entry, fallbackType = "") => {
+      if (!entry || typeof entry !== "object") return;
+      if (entry.type === "folder" && Array.isArray(entry.items)) {
+        for (const child of entry.items) extractEntry(child, fallbackType);
+        return;
+      }
+      const ent = entry.show || entry.audiobook || entry.item || entry.entity || entry.content?.data || entry;
+      const uri = ent?.uri || entry?.uri || "";
+      if (!uri) return;
+      const isAudiobook =
+        uri.includes(":audiobook:") ||
+        fallbackType === "audiobook" ||
+        ent?.type === "audiobook" ||
+        ent?.__typename === "Audiobook" ||
+        ent?.mediaType === "audiobook" ||
+        Boolean(ent?.authors?.length);
+      const isPodcast =
+        !isAudiobook &&
+        (uri.includes(":show:") ||
+          fallbackType === "podcast" ||
+          ent?.type === "show" ||
+          ent?.__typename === "Podcast");
+      if (!isAudiobook && !isPodcast) return;
+      const ts =
+        entry?.addedAt?.timestamp ||
+        (typeof entry?.addedAt === "number" ? entry.addedAt : Date.parse(entry?.addedAt || entry?.added_at || "")) ||
+        entry?.timestamp ||
+        0;
+      const title = ent?.name || ent?.title || entry?.name || "";
+      const authorsText = Array.isArray(ent?.authors)
+        ? ent.authors.map((a) => a?.name || a).filter(Boolean).join(", ")
+        : "";
+      const subtitle =
+        authorsText ||
+        ent?.publisher?.name ||
+        (typeof ent?.publisher === "string" ? ent.publisher : "") ||
+        entry?.publisher?.name ||
+        (typeof entry?.publisher === "string" ? entry.publisher : "") ||
+        "";
+      const image = resolveFirstImage(
+        ent?.images,
+        ent?.coverArt?.sources,
+        ent?.coverArt,
+        entry?.images
+      );
+      pushItem({
+        uri,
+        title,
+        subtitle,
+        image,
+        timestamp: Number.isFinite(ts) ? ts : 0,
+        type: isAudiobook ? "audiobook" : "podcast",
+      });
+    };
+
+    if (this.libraryAPI && typeof this.libraryAPI.getContents === "function") {
+      try {
+        const res = await this.libraryAPI.getContents({ offset: 0, limit: 200 });
+        for (const it of res?.items || []) extractEntry(it);
+      } catch {
+        // fall through
+      }
+
+      if (typeof this.libraryAPI.getContentsPrimaryFilterId === "function") {
+        for (const [filterKey, kind] of [
+          ["show", "podcast"],
+          ["podcast", "podcast"],
+          ["audiobook", "audiobook"],
+          ["book", "audiobook"],
+        ]) {
+          try {
+            const filterId = this.libraryAPI.getContentsPrimaryFilterId(filterKey);
+            if (!filterId) continue;
+            const res = await this.libraryAPI.getContents({
+              offset: 0,
+              limit: 200,
+              filters: [filterId],
+            });
+            for (const it of res?.items || []) extractEntry(it, kind);
+          } catch {
+            // fall through
+          }
+        }
+      }
+    }
+
+    const hasPodcasts = () => items.some((i) => i.type === "podcast");
+    const hasAudiobooks = () => items.some((i) => i.type === "audiobook");
+
+    if (!hasPodcasts() && this.libraryAPI && typeof this.libraryAPI.getShows === "function") {
+      try {
+        const res = await this.libraryAPI.getShows({ offset: 0, limit: 100 });
+        for (const it of res?.items || []) extractEntry(it, "podcast");
+      } catch {
+        // ignore
+      }
+    }
+
+    if (!hasAudiobooks() && this.libraryAPI && typeof this.libraryAPI.getAudiobooks === "function") {
+      try {
+        const res = await this.libraryAPI.getAudiobooks({ offset: 0, limit: 100 });
+        for (const it of res?.items || []) extractEntry(it, "audiobook");
+      } catch {
+        // ignore
+      }
+    }
+
+    if (!hasPodcasts()) {
+      try {
+        const res = await this.webApi("/me/shows?limit=50");
+        for (const it of res?.items || []) extractEntry(it, "podcast");
+      } catch {
+        // silent
+      }
+    }
+    if (!hasAudiobooks()) {
+      try {
+        const res = await this.webApi("/me/audiobooks?limit=50");
+        for (const it of res?.items || []) extractEntry(it, "audiobook");
+      } catch {
+        // silent
+      }
+    }
+
+    let recents = [];
+    try {
+      const allRecents = await this.getRecents({ hidePodcasts: false, hideAudiobooks: false });
+      recents = (allRecents || []).filter(
+        (it) => it && (it.type === "podcast" || it.type === "audiobook")
+      );
+    } catch {
+      recents = [];
+    }
+
+    // Ensure the currently active or just-paused podcast/audiobook appears immediately
+    try {
+      const st = this.getPlayerState();
+      if (st) {
+        const spokenUri = [st.contextUri, st.albumUri, st.uri].find(
+          (u) =>
+            u &&
+            (u.includes(":show:") ||
+              u.includes(":audiobook:") ||
+              u.includes(":episode:") ||
+              u.includes(":chapter:"))
+        );
+        if (spokenUri && !recents.some((r) => r.uri === spokenUri)) {
+          const libMatch = items.find((it) => it.uri === spokenUri);
+          const kind =
+            libMatch?.type ||
+            (spokenUri.includes(":audiobook:") || spokenUri.includes(":chapter:")
+              ? "audiobook"
+              : "podcast");
+          recents.unshift({
+            uri: spokenUri,
+            title: libMatch?.title || st.contextName || st.albumName || st.title || uriToId(spokenUri),
+            subtitle: libMatch?.subtitle || st.artist || (kind === "audiobook" ? "Audiobook" : "Podcast"),
+            image: libMatch?.image || st.image || "",
+            timestamp: Date.now(),
+            type: kind,
+          });
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    return { items, recents };
   }
 
   // ---------- Heart / Love Track Toggle (Player Mode & Tracks) ----------
@@ -2544,6 +3985,21 @@ class SpotifyBridge {
       return false;
     }
 
+    if (kind === "podcast" || kind === "audiobook") {
+      const libHit = await this._libraryContainsSingle(uri);
+      if (libHit !== null) return libHit;
+      try {
+        const endpoint =
+          kind === "audiobook"
+            ? `/me/audiobooks/contains?ids=${encodeURIComponent(id)}`
+            : `/me/shows/contains?ids=${encodeURIComponent(id)}`;
+        const res = await this.webApi(endpoint);
+        return Array.isArray(res) ? Boolean(res[0]) : false;
+      } catch {
+        return false;
+      }
+    }
+
     return false;
   }
 
@@ -2609,6 +4065,14 @@ class SpotifyBridge {
         });
       } else if (kind === "artist") {
         await this.webApi(`/me/following?type=artist&ids=${encodeURIComponent(id)}`, {
+          method: nextSaved ? "PUT" : "DELETE",
+        });
+      } else if (kind === "podcast") {
+        await this.webApi(`/me/shows?ids=${encodeURIComponent(id)}`, {
+          method: nextSaved ? "PUT" : "DELETE",
+        });
+      } else if (kind === "audiobook") {
+        await this.webApi(`/me/audiobooks?ids=${encodeURIComponent(id)}`, {
           method: nextSaved ? "PUT" : "DELETE",
         });
       } else if (kind === "playlist" || kind === "radio") {
@@ -2730,15 +4194,16 @@ class SpotifyBridge {
     return results;
   }
 
-  async addTrackToPlaylist(playlistUri, trackUri) {
-    if (!playlistUri || !trackUri) return false;
+  async addTracksToPlaylist(playlistUri, trackUris) {
+    const uris = (Array.isArray(trackUris) ? trackUris : [trackUris]).filter(Boolean);
+    if (!playlistUri || !uris.length) return false;
     if (!this.playlistAPI) this._hydrateFromRegistryAndPlatform();
 
     if (this.playlistAPI && typeof this.playlistAPI.add === "function") {
       const attempts = [
-        () => this.playlistAPI.add(playlistUri, [trackUri], { after: "end" }),
-        () => this.playlistAPI.add(playlistUri, [trackUri], { after: { uri: "end" } }),
-        () => this.playlistAPI.add(playlistUri, [trackUri]),
+        () => this.playlistAPI.add(playlistUri, uris, { after: "end" }),
+        () => this.playlistAPI.add(playlistUri, uris, { after: { uri: "end" } }),
+        () => this.playlistAPI.add(playlistUri, uris),
       ];
       for (const fn of attempts) {
         try {
@@ -2753,14 +4218,271 @@ class SpotifyBridge {
 
     try {
       const id = uriToId(playlistUri);
-      await this.webApi(`/playlists/${encodeURIComponent(id)}/tracks`, {
-        method: "POST",
-        body: JSON.stringify({ uris: [trackUri] }),
+      for (let i = 0; i < uris.length; i += 100) {
+        await this.webApi(`/playlists/${encodeURIComponent(id)}/tracks`, {
+          method: "POST",
+          body: JSON.stringify({ uris: uris.slice(i, i + 100) }),
+        });
+      }
+      this.invalidateDetailCache(playlistUri);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async addTrackToPlaylist(playlistUri, trackUri) {
+    return this.addTracksToPlaylist(playlistUri, [trackUri]);
+  }
+
+  async removeTracksFromPlaylist(playlistUri, trackItems) {
+    const rawList = Array.isArray(trackItems) ? trackItems : [trackItems];
+    const items = rawList
+      .map((it) => (typeof it === "string" ? { uri: it, uid: "" } : { uri: it?.uri || "", uid: it?.uid || "" }))
+      .filter((it) => it.uri);
+    if (!playlistUri || !items.length) return false;
+    if (!this.playlistAPI) this._hydrateFromRegistryAndPlatform();
+
+    if (this.playlistAPI && typeof this.playlistAPI.remove === "function") {
+      const withUids = items.map((it) => (it.uid ? { uri: it.uri, uid: it.uid } : { uri: it.uri }));
+      const uidOnly = items.filter((it) => it.uid).map((it) => ({ uid: it.uid }));
+      const uriOnly = items.map((it) => ({ uri: it.uri }));
+      const attempts = [
+        () => this.playlistAPI.remove(playlistUri, withUids),
+        ...(uidOnly.length === items.length ? [() => this.playlistAPI.remove(playlistUri, uidOnly)] : []),
+        () => this.playlistAPI.remove(playlistUri, uriOnly),
+      ];
+      for (const fn of attempts) {
+        try {
+          await fn();
+          this.invalidateDetailCache(playlistUri);
+          return true;
+        } catch {
+          // try next signature
+        }
+      }
+    }
+
+    try {
+      const id = uriToId(playlistUri);
+      for (let i = 0; i < items.length; i += 100) {
+        await this.webApi(`/playlists/${encodeURIComponent(id)}/tracks`, {
+          method: "DELETE",
+          body: JSON.stringify({ tracks: items.slice(i, i + 100).map((it) => ({ uri: it.uri })) }),
+        });
+      }
+      this.invalidateDetailCache(playlistUri);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async updatePlaylistDetails(playlistUri, { name, description } = {}) {
+    if (!playlistUri) return false;
+    const cleanName = typeof name === "string" ? name.trim() : undefined;
+    const cleanDesc = typeof description === "string" ? description.trim() : undefined;
+    if (!cleanName && cleanDesc === undefined) return false;
+    if (!this.playlistAPI) this._hydrateFromRegistryAndPlatform();
+
+    if (this.playlistAPI) {
+      const payload = {};
+      if (cleanName) payload.name = cleanName;
+      if (cleanDesc !== undefined) payload.description = cleanDesc;
+      const attempts = [];
+      if (typeof this.playlistAPI.updateDetails === "function") {
+        attempts.push(() => this.playlistAPI.updateDetails(playlistUri, payload));
+      }
+      if (typeof this.playlistAPI.updateMetadata === "function") {
+        attempts.push(() => this.playlistAPI.updateMetadata(playlistUri, payload));
+      }
+      if (cleanName && typeof this.playlistAPI.setName === "function") {
+        attempts.push(() => this.playlistAPI.setName(playlistUri, cleanName));
+      }
+      for (const fn of attempts) {
+        try {
+          await fn();
+          this.invalidateDetailCache(playlistUri);
+          return true;
+        } catch {
+          // try next
+        }
+      }
+    }
+
+    try {
+      const id = uriToId(playlistUri);
+      const body = {};
+      if (cleanName) body.name = cleanName;
+      if (cleanDesc !== undefined) body.description = cleanDesc;
+      await this.webApi(`/playlists/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: JSON.stringify(body),
       });
       this.invalidateDetailCache(playlistUri);
       return true;
     } catch {
       return false;
+    }
+  }
+
+  async updatePlaylistCover(playlistUri, base64Jpeg) {
+    if (!playlistUri || !base64Jpeg) return false;
+    try {
+      const id = uriToId(playlistUri);
+      const token = await this.getAccessToken();
+      if (!token) return false;
+      const res = await fetch(`${WEB_API_BASE}/playlists/${encodeURIComponent(id)}/images`, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "image/jpeg",
+        },
+        body: base64Jpeg,
+      });
+      if (!res.ok) return false;
+      this.invalidateDetailCache(playlistUri);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async reorderPlaylistTrack(playlistUri, { fromIndex, toIndex, fromUid = "", targetUid = "", afterTarget = false } = {}) {
+    if (!playlistUri || fromIndex === toIndex || fromIndex < 0 || toIndex < 0) return false;
+    if (!this.playlistAPI) this._hydrateFromRegistryAndPlatform();
+
+    if (this.playlistAPI && typeof this.playlistAPI.move === "function" && fromUid && targetUid) {
+      const pos = afterTarget ? { after: targetUid } : { before: targetUid };
+      const posObj = afterTarget ? { after: { uid: targetUid } } : { before: { uid: targetUid } };
+      const attempts = [
+        () => this.playlistAPI.move(playlistUri, [{ uid: fromUid }], posObj),
+        () => this.playlistAPI.move(playlistUri, [fromUid], pos),
+      ];
+      for (const fn of attempts) {
+        try {
+          await fn();
+          this.invalidateDetailCache(playlistUri);
+          return true;
+        } catch {
+          // try next
+        }
+      }
+    }
+
+    try {
+      const id = uriToId(playlistUri);
+      const insertBefore = toIndex > fromIndex ? toIndex + 1 : toIndex;
+      await this.webApi(`/playlists/${encodeURIComponent(id)}/tracks`, {
+        method: "PUT",
+        body: JSON.stringify({ range_start: fromIndex, insert_before: insertBefore, range_length: 1 }),
+      });
+      this.invalidateDetailCache(playlistUri);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async getQueue() {
+    if (!this.playerAPI) this._hydrateFromRegistryAndPlatform();
+    const normalizeQueueItem = (raw, idx, isQueued = false) => {
+      if (!raw) return null;
+      const item = raw.track || raw.item || raw;
+      const uri = item?.uri || raw?.uri || "";
+      if (!uri || uri.startsWith("spotify:delimiter")) return null;
+      const meta = item.metadata || raw.metadata || {};
+      const title = item.name || item.title || meta.title || "";
+      if (!title) return null;
+      const artistObjs = (item.artists || [])
+        .map((a) => ({
+          name: a?.name || a?.profile?.name || "",
+          uri: a?.uri || a?.link || "",
+        }))
+        .filter((a) => a.name);
+      if (!artistObjs.length && (meta.artist_name || meta.artist_uri)) {
+        artistObjs.push({
+          name: meta.artist_name || "",
+          uri: meta.artist_uri || "",
+        });
+      } else if (artistObjs[0] && !artistObjs[0].uri && meta.artist_uri) {
+        artistObjs[0].uri = meta.artist_uri;
+      }
+      const artist = artistObjs.map((a) => a.name).filter(Boolean).join(", ");
+      const artistUri = artistObjs[0]?.uri || meta.artist_uri || "";
+      const albumName = item.album?.name || meta.album_title || "";
+      const albumUri = item.album?.uri || item.album?.link || meta.album_uri || "";
+      const showUri =
+        [item.show?.uri, item.show?.link, albumUri].find(
+          (u) => typeof u === "string" && (u.includes(":show:") || u.includes(":audiobook:"))
+        ) || "";
+      const image = resolveFirstImage(item.images, item.album?.images, meta.image_url, raw.images);
+      const duration = item.duration?.milliseconds ?? item.duration_ms ?? Number(meta.duration || 0) ?? 0;
+      return {
+        index: idx,
+        uri,
+        uid: raw.uid || item.uid || "",
+        title,
+        artist,
+        artists: artistObjs,
+        artistUri,
+        albumName,
+        albumUri,
+        showUri,
+        image,
+        duration,
+        isQueued: Boolean(isQueued || raw.provider === "queue" || meta.provider === "queue"),
+      };
+    };
+
+    try {
+      let qRes = null;
+      if (typeof this.playerAPI?.getQueue === "function") {
+        qRes = await this.playerAPI.getQueue().catch(() => null);
+      }
+      const rawState = this.playerAPI?._state || null;
+      const queuedRaw = qRes?.queued || qRes?.nextUp?.filter?.((x) => x?.provider === "queue") || [];
+      const nextRaw = qRes?.nextUp || qRes?.nextTracks || rawState?.nextUpTracks || rawState?.nextTracks || rawState?.future || [];
+
+      const queued = [];
+      const nextUp = [];
+      const seenUids = new Set();
+
+      for (const r of queuedRaw) {
+        const norm = normalizeQueueItem(r, queued.length + 1, true);
+        if (!norm) continue;
+        const k = norm.uid || `${norm.uri}:${queued.length}`;
+        if (seenUids.has(k)) continue;
+        seenUids.add(k);
+        queued.push(norm);
+      }
+      for (const r of nextRaw) {
+        const isQ = Boolean(r?.provider === "queue" || r?.metadata?.provider === "queue");
+        const norm = normalizeQueueItem(r, (isQ ? queued.length : nextUp.length) + 1, isQ);
+        if (!norm) continue;
+        const k = norm.uid || `${norm.uri}:${isQ ? "q" : "n"}:${nextUp.length}`;
+        if (seenUids.has(k)) continue;
+        seenUids.add(k);
+        if (isQ) queued.push(norm);
+        else nextUp.push(norm);
+      }
+
+      if (queued.length || nextUp.length) {
+        return { queued, nextUp };
+      }
+    } catch {
+      // fall through to Web API
+    }
+
+    try {
+      const res = await this.webApi("/me/player/queue");
+      const list = Array.isArray(res?.queue) ? res.queue : [];
+      const nextUp = list
+        .map((it, i) => normalizeQueueItem(it, i + 1, false))
+        .filter(Boolean);
+      return { queued: [], nextUp };
+    } catch {
+      return { queued: [], nextUp: [] };
     }
   }
 
@@ -2830,7 +4552,7 @@ class SpotifyBridge {
         const loved = await this.getLoved();
         if (loved?.tracks?.length) {
           return {
-            title: loved.title || "Liked Songs",
+            title: loved.title || "Loved",
             uri: ctxUri,
             kind: "loved",
             tracks: loved.tracks,
@@ -3011,12 +4733,21 @@ class SpotifyBridge {
         t.addedAt ??
         t.added_at
     );
+    const artistObjs = artistList
+      .map((a) => ({
+        name: a?.profile?.name || a?.name || "",
+        uri: a?.uri || a?.link || "",
+      }))
+      .filter((a) => a.name);
+    const artistUris = artistObjs.map((a) => a.uri).filter(Boolean);
     return {
       index,
       uri,
       title: t.name || "",
       artist: artistNames.join(", "),
-      artistUri: artistList[0]?.uri || artistList[0]?.link || "",
+      artists: artistObjs,
+      artistUri: artistUris[0] || "",
+      artistUris,
       albumName: album.name || "",
       albumUri: album.uri || album.link || "",
       addedAt,
@@ -3125,100 +4856,101 @@ class SpotifyBridge {
     return null;
   }
 
+  async getLovedPage(offset = 0, limit = 250) {
+    if (!this.libraryAPI || !this.playlistAPI || !this.rootlistAPI) {
+      this._hydrateFromRegistryAndPlatform();
+    }
+    const likedUri = this._resolveLikedSongsUri(true);
+    let rawItems = [];
+    let totalCount = 0;
+
+    if (this.libraryAPI && typeof this.libraryAPI.getTracks === "function") {
+      try {
+        const res = await this.libraryAPI.getTracks({ offset, limit });
+        if (Array.isArray(res?.items) && res.items.length) {
+          rawItems = res.items;
+          totalCount = res.totalLength ?? res.unfilteredTotalLength ?? offset + rawItems.length;
+        } else if (typeof res?.totalLength === "number" && res.totalLength === 0) {
+          rawItems = [];
+          totalCount = 0;
+        }
+      } catch {
+        // fall through
+      }
+    }
+
+    if (!rawItems.length && this.playlistAPI && typeof this.playlistAPI.getContents === "function") {
+      try {
+        const res = await this.playlistAPI.getContents(likedUri, { offset, limit });
+        if (Array.isArray(res?.items) && res.items.length) {
+          rawItems = res.items;
+          totalCount = res.totalLength ?? res.unfilteredTotalLength ?? offset + rawItems.length;
+        }
+      } catch {
+        // fall through
+      }
+    }
+
+    if (!rawItems.length && offset === 0 && this.cosmos && typeof this.cosmos.get === "function") {
+      try {
+        const res = await this.cosmos.get(`sp://core-collection/unstable/@/list/tracks/all?limit=${limit}`);
+        const list = res?.items || res?.body?.items || [];
+        if (list.length) {
+          rawItems = list;
+          totalCount = res?.totalLength ?? res?.unfilteredLength ?? list.length;
+        }
+      } catch {
+        // fall through
+      }
+    }
+
+    if (!rawItems.length && !this.libraryAPI) {
+      try {
+        const res = await this.webApi(`/me/tracks?offset=${offset}&limit=${Math.min(50, limit)}`);
+        if (Array.isArray(res?.items)) {
+          rawItems = res.items;
+          totalCount = res.total ?? offset + rawItems.length;
+        }
+      } catch {
+        // silent
+      }
+    }
+
+    const tracks = [];
+    for (const raw of rawItems) {
+      const norm = this._normalizeLovedTrack(raw, offset + tracks.length + 1);
+      if (norm) tracks.push(norm);
+    }
+
+    return {
+      uri: likedUri,
+      totalCount: totalCount || offset + tracks.length,
+      tracks,
+      hasMore: totalCount > offset + tracks.length && tracks.length > 0,
+    };
+  }
+
   async getLoved() {
     if (!this.libraryAPI || !this.playlistAPI || !this.rootlistAPI) {
       this._hydrateFromRegistryAndPlatform();
     }
 
-    const likedUriPromise = Promise.resolve(this._resolveLikedSongsUri(true));
     const customLovedPromise = this._findCustomLovedPlaylist().catch(() => null);
 
-    const fetchTracks = async () => {
-      const likedUri = await likedUriPromise;
-      let rawItems = [];
-      let totalCount = 0;
-
-      // 1. Spotify's native LibraryAPI.getTracks (exact API powering Liked Songs, zero 429!)
-      if (this.libraryAPI && typeof this.libraryAPI.getTracks === "function") {
-        try {
-          const res = await this.libraryAPI.getTracks({ offset: 0, limit: 250 });
-          if (Array.isArray(res?.items) && res.items.length) {
-            rawItems = res.items;
-            totalCount = res.totalLength ?? res.unfilteredTotalLength ?? rawItems.length;
-          } else if (typeof res?.totalLength === "number" && res.totalLength === 0) {
-            rawItems = [];
-            totalCount = 0;
-          }
-        } catch {
-          // fall through
-        }
-      }
-
-      // 2. Spotify's native PlaylistAPI.getContents on the collection URI
-      if (!rawItems.length && this.playlistAPI && typeof this.playlistAPI.getContents === "function") {
-        try {
-          const res = await this.playlistAPI.getContents(likedUri, { offset: 0, limit: 250 });
-          if (Array.isArray(res?.items) && res.items.length) {
-            rawItems = res.items;
-            totalCount = res.totalLength ?? res.unfilteredTotalLength ?? rawItems.length;
-          }
-        } catch {
-          // fall through
-        }
-      }
-
-      // 3. Internal Cosmos collection endpoint
-      if (!rawItems.length && this.cosmos && typeof this.cosmos.get === "function") {
-        try {
-          const res = await this.cosmos.get("sp://core-collection/unstable/@/list/tracks/all?limit=250");
-          const list = res?.items || res?.body?.items || [];
-          if (list.length) {
-            rawItems = list;
-            totalCount = res?.totalLength ?? res?.unfilteredLength ?? list.length;
-          }
-        } catch {
-          // fall through
-        }
-      }
-
-      // 4. Last-resort single Web API call ONLY if all internal APIs were unavailable
-      if (!rawItems.length && !this.libraryAPI) {
-        try {
-          const res = await this.webApi("/me/tracks?limit=50");
-          if (Array.isArray(res?.items)) {
-            rawItems = res.items;
-            totalCount = res.total ?? rawItems.length;
-          }
-        } catch {
-          // silent
-        }
-      }
-
-      const tracks = [];
-      for (const raw of rawItems) {
-        const norm = this._normalizeLovedTrack(raw, tracks.length + 1);
-        if (norm) tracks.push(norm);
-      }
-
-      return {
-        uri: likedUri,
-        totalCount: totalCount || tracks.length,
-        tracks,
-      };
-    };
-
-    const [{ uri, totalCount, tracks }, customLovedPlaylist] = await Promise.all([
-      fetchTracks(),
+    const [{ uri, totalCount, tracks, hasMore }, customLovedPlaylist] = await Promise.all([
+      this.getLovedPage(0, 250),
       customLovedPromise,
     ]);
 
     return {
-      title: "Liked Songs",
-      subtitle: "Your Liked Songs",
+      title: "Loved",
+      subtitle: "Your Loved Songs",
       meta: `${totalCount} ${totalCount === 1 ? "song" : "songs"}`,
       uri,
       image: tracks[0]?.image || "",
       tracks,
+      totalCount,
+      hasMore,
       customLovedPlaylist: customLovedPlaylist || null,
     };
   }
@@ -3592,18 +5324,49 @@ class SpotifyBridge {
         }
 
         const typeName = d.__typename || "";
-        if (!["Album", "Playlist", "Artist", "Track"].includes(typeName)) continue;
+        const isSpokenType = [
+          "Podcast",
+          "Show",
+          "Episode",
+          "PodcastEpisode",
+          "Audiobook",
+          "Chapter",
+        ].includes(typeName);
+        if (!["Album", "Playlist", "Artist", "Track"].includes(typeName) && !isSpokenType) continue;
         const itemUri = d.uri || entryUri;
         if (!itemUri || itemSeen.has(itemUri)) continue;
         itemSeen.add(itemUri);
 
         const title = d.name || d.profile?.name || "";
+        const authorsText = Array.isArray(d.authors)
+          ? d.authors.map((a) => a?.name || a).filter(Boolean).join(", ")
+          : "";
         const subtitle =
+          authorsText ||
+          d.publisher?.name ||
+          (typeof d.publisher === "string" ? d.publisher : "") ||
+          d.podcastV2?.data?.name ||
           (d.artists?.items || []).map((a) => a?.profile?.name || a?.name).filter(Boolean).join(", ") ||
           d.ownerV2?.data?.name ||
           (d.description ? d.description.replace(/<[^>]+>/g, "").slice(0, 90) : "") ||
           "";
-        const kind = isRadioEntity(itemUri, title, subtitle) ? "radio" : typeName.toLowerCase();
+        let kind;
+        if (
+          typeName === "Audiobook" ||
+          typeName === "Chapter" ||
+          itemUri.includes(":audiobook:") ||
+          itemUri.includes(":chapter:")
+        ) {
+          kind = "audiobook";
+        } else if (
+          isSpokenType ||
+          itemUri.includes(":show:") ||
+          itemUri.includes(":episode:")
+        ) {
+          kind = "podcast";
+        } else {
+          kind = isRadioEntity(itemUri, title, subtitle) ? "radio" : typeName.toLowerCase();
+        }
         items.push({
           uri: itemUri,
           title,
@@ -3612,8 +5375,10 @@ class SpotifyBridge {
           image: resolveFirstImage(
             d.coverArt?.sources,
             d.images?.items?.[0]?.sources,
+            d.images,
             d.visuals?.avatarImage?.sources,
-            d.albumOfTrack?.coverArt?.sources
+            d.albumOfTrack?.coverArt?.sources,
+            d.podcastV2?.data?.coverArt?.sources
           ),
         });
       }
@@ -3640,6 +5405,113 @@ class SpotifyBridge {
       subgenres,
       sections,
     };
+  }
+
+  async getSpokenBrowse() {
+    const data = await this.pathfinder("browseAll", {
+      pagePagination: { offset: 0, limit: 10 },
+      sectionPagination: { offset: 0, limit: 99 },
+      browseEndUserIntegration: this._getBrowseIntegration(),
+    });
+    const sections = data?.browseStart?.sections?.items || [];
+    const hubs = [];
+    const seen = new Set();
+
+    const podcastRe = /^podcasts?(?:\s*charts?)?$/i;
+    const audiobookRe = /^audiobooks?$/i;
+
+    for (const sec of sections) {
+      for (const item of sec?.sectionItems?.items || []) {
+        const content = item?.content?.data || item?.content;
+        const uri = item?.uri || content?.featureUri || content?.uri || "";
+        if (!uri || seen.has(uri)) continue;
+        if (!uri.includes(":page:") && !uri.includes(":section:")) continue;
+        const card = content?.data?.cardRepresentation || content?.cardRepresentation || content;
+        const rawTitle =
+          card?.title?.transformedLabel ||
+          card?.title?.text ||
+          content?.title?.transformedLabel ||
+          content?.title?.text ||
+          content?.name ||
+          "";
+        const title = rawTitle.trim();
+        if (!title) continue;
+        let spokenKind = "";
+        if (podcastRe.test(title)) spokenKind = "podcast";
+        else if (audiobookRe.test(title)) spokenKind = "audiobook";
+        else continue;
+
+        seen.add(uri);
+        const { image, color } = this._extractBrowseCardVisuals(
+          item,
+          content,
+          card,
+          `${uri}:${title}`
+        );
+        this._genreVisualCache.set(uri, { image, color });
+        hubs.push({ uri, title, image, color, spokenKind });
+      }
+    }
+
+    const categories = [];
+    const catSeen = new Set();
+    const shelves = [];
+
+    const mainPodcastHub = hubs.find((h) => /^podcasts?$/i.test(h.title)) || hubs.find((h) => h.spokenKind === "podcast");
+    const mainBookHub = hubs.find((h) => h.spokenKind === "audiobook");
+    const chartHub = hubs.find((h) => /charts?/i.test(h.title));
+
+    if (chartHub) {
+      catSeen.add(chartHub.uri);
+      categories.push({ ...chartHub });
+    }
+
+    const pagesToLoad = [mainPodcastHub, mainBookHub].filter(Boolean);
+    const loadedPages = await Promise.all(
+      pagesToLoad.map((hub) =>
+        this.getBrowsePage(hub.uri)
+          .then((page) => ({ hub, page }))
+          .catch(() => ({ hub, page: null }))
+      )
+    );
+
+    for (const { hub, page } of loadedPages) {
+      if (!page) {
+        if (!catSeen.has(hub.uri)) {
+          catSeen.add(hub.uri);
+          categories.push({ ...hub });
+        }
+        continue;
+      }
+      for (const sub of page.subgenres || []) {
+        if (!sub?.uri || catSeen.has(sub.uri)) continue;
+        catSeen.add(sub.uri);
+        categories.push({ ...sub, spokenKind: hub.spokenKind });
+      }
+      for (const sec of (page.sections || []).slice(0, 4)) {
+        const spokenItems = (sec.items || []).filter(
+          (it) => it && (it.kind === "podcast" || it.kind === "audiobook")
+        );
+        if (spokenItems.length) {
+          shelves.push({
+            title: sec.title,
+            spokenKind: hub.spokenKind,
+            items: spokenItems,
+          });
+        }
+      }
+    }
+
+    // Ensure top-level hubs are available if no subcategories came back for a kind
+    for (const hub of [mainPodcastHub, mainBookHub].filter(Boolean)) {
+      const hasAnyForKind = categories.some((c) => c.spokenKind === hub.spokenKind);
+      if (!hasAnyForKind && !catSeen.has(hub.uri)) {
+        catSeen.add(hub.uri);
+        categories.push({ ...hub });
+      }
+    }
+
+    return { hubs, categories, shelves };
   }
 
   // ---------- Search (Artists, Albums, Playlists, Radio, Tracks) ----------
@@ -3714,11 +5586,15 @@ class SpotifyBridge {
     const tracks = (sv2.tracksV2?.items || [])
       .map((it) => {
         const d = it.item?.data || it.data || it;
+        const artistObjs = (d.artists?.items || [])
+          .map((a) => ({ name: a?.profile?.name || "", uri: a?.uri || "" }))
+          .filter((a) => a.name);
         return {
           uri: d.uri,
           title: d.name || "",
-          artist: (d.artists?.items || []).map((a) => a?.profile?.name).filter(Boolean).join(", "),
-          artistUri: d.artists?.items?.[0]?.uri || "",
+          artist: artistObjs.map((a) => a.name).join(", "),
+          artists: artistObjs,
+          artistUri: artistObjs[0]?.uri || "",
           albumName: d.albumOfTrack?.name || "",
           albumUri: d.albumOfTrack?.uri || "",
           duration: d.duration?.totalMilliseconds || 0,
@@ -3728,6 +5604,132 @@ class SpotifyBridge {
       .filter((x) => x.uri && x.title);
 
     return { artists, albums, playlists, radio, tracks };
+  }
+
+  async searchSpoken(query) {
+    const q = String(query || "").trim();
+    if (!q) return { podcasts: [], audiobooks: [], episodes: [] };
+
+    const podcasts = [];
+    const audiobooks = [];
+    const episodes = [];
+    const seenPod = new Set();
+    const seenBook = new Set();
+    const seenEp = new Set();
+
+    try {
+      const data = await this.pathfinder("searchDesktop", {
+        searchTerm: q,
+        offset: 0,
+        limit: 12,
+        numberOfTopResults: 5,
+        includeAudiobooks: true,
+        includeArtistHasConcertsField: false,
+        includePreReleases: true,
+        includeAuthors: true,
+      });
+      const sv2 = data?.searchV2;
+      if (sv2) {
+        for (const it of sv2.podcasts?.items || []) {
+          const d = it?.data || it;
+          if (!d?.uri || seenPod.has(d.uri)) continue;
+          seenPod.add(d.uri);
+          podcasts.push({
+            uri: d.uri,
+            title: d.name || "",
+            subtitle: d.publisher?.name || "Podcast",
+            image: resolveFirstImage(d.coverArt?.sources, d.images),
+            type: "podcast",
+          });
+        }
+        for (const it of sv2.audiobooks?.items || []) {
+          const d = it?.data || it;
+          if (!d?.uri || seenBook.has(d.uri)) continue;
+          seenBook.add(d.uri);
+          const authors = (d.authors || []).map((a) => a?.name).filter(Boolean).join(", ");
+          audiobooks.push({
+            uri: d.uri,
+            title: d.name || "",
+            subtitle: authors || d.publisher?.name || "Audiobook",
+            image: resolveFirstImage(d.coverArt?.sources, d.images),
+            type: "audiobook",
+          });
+        }
+        for (const it of sv2.episodes?.items || []) {
+          const d = it?.data || it;
+          if (!d?.uri || seenEp.has(d.uri)) continue;
+          seenEp.add(d.uri);
+          const showData = d.podcastV2?.data || d.podcast || {};
+          episodes.push({
+            uri: d.uri,
+            title: d.name || "",
+            artist: showData.name || "Podcast Episode",
+            albumName: showData.name || "",
+            albumUri: showData.uri || "",
+            duration: d.duration?.totalMilliseconds || 0,
+            releaseDate: formatReleaseDate(d.releaseDate),
+            image: resolveFirstImage(d.coverArt?.sources, showData.coverArt?.sources),
+            isSpoken: true,
+          });
+        }
+      }
+    } catch {
+      // fall through to Web API fallback below
+    }
+
+    if (!podcasts.length && !audiobooks.length && !episodes.length) {
+      try {
+        const res = await this.webApi(
+          `/search?q=${encodeURIComponent(q)}&type=show,episode,audiobook&limit=10`
+        );
+        for (const s of res?.shows?.items || []) {
+          if (!s?.uri || seenPod.has(s.uri)) continue;
+          seenPod.add(s.uri);
+          podcasts.push({
+            uri: s.uri,
+            title: s.name || "",
+            subtitle: s.publisher || "Podcast",
+            image: resolveImageUrl(s.images),
+            type: "podcast",
+          });
+        }
+        for (const b of res?.audiobooks?.items || []) {
+          if (!b?.uri || seenBook.has(b.uri)) continue;
+          seenBook.add(b.uri);
+          const authors = (b.authors || []).map((a) => a?.name).filter(Boolean).join(", ");
+          audiobooks.push({
+            uri: b.uri,
+            title: b.name || "",
+            subtitle: authors || b.publisher || "Audiobook",
+            image: resolveImageUrl(b.images),
+            type: "audiobook",
+          });
+        }
+        for (const ep of res?.episodes?.items || []) {
+          if (!ep?.uri || seenEp.has(ep.uri)) continue;
+          seenEp.add(ep.uri);
+          episodes.push({
+            uri: ep.uri,
+            title: ep.name || "",
+            artist: ep.show?.name || "Podcast Episode",
+            albumName: ep.show?.name || "",
+            albumUri: ep.show?.uri || "",
+            duration: ep.duration_ms || 0,
+            releaseDate: formatReleaseDate(ep.release_date),
+            image: resolveImageUrl(ep.images),
+            isSpoken: true,
+          });
+        }
+      } catch {
+        // silent
+      }
+    }
+
+    return {
+      podcasts: podcasts.filter((x) => x.uri && x.title),
+      audiobooks: audiobooks.filter((x) => x.uri && x.title),
+      episodes: episodes.filter((x) => x.uri && x.title),
+    };
   }
 
   // ---------- Shared Detail Cache & Inspector Item ----------
@@ -3804,7 +5806,189 @@ class SpotifyBridge {
     const kind = uriType(str);
     if (kind === "album") return this.getAlbum(str, opts);
     if (kind === "artist") return this.getArtist(str, opts);
+    if (kind === "podcast") return this.getShow(str, opts);
+    if (kind === "audiobook") return this.getAudiobook(str, opts);
     return this.getPlaylist(str, opts);
+  }
+
+  // ---------- Spoken-Word Detail Views: Podcast Show & Audiobook ----------
+
+  async getShow(uri, opts = {}) {
+    return this._getCachedDetail(uri, () => this._fetchSpokenDetail(uri, "podcast"), opts);
+  }
+
+  async getAudiobook(uri, opts = {}) {
+    return this._getCachedDetail(uri, () => this._fetchSpokenDetail(uri, "audiobook"), opts);
+  }
+
+  _normalizeSpokenItem(raw, idx, parentTitle, parentUri, parentImage) {
+    if (!raw || typeof raw !== "object") return null;
+    const item = raw.episode || raw.chapter || raw.item || raw;
+    const uri = item.uri || raw.uri || "";
+    if (!uri) return null;
+    const duration =
+      item.duration?.milliseconds ??
+      item.duration?.totalMilliseconds ??
+      item.duration_ms ??
+      0;
+    const resumePos =
+      item.playedState?.playPositionMilliseconds ??
+      item.resumePoint?.resume_position_ms ??
+      item.resume_point?.resume_position_ms ??
+      0;
+    const played = Boolean(
+      item.playedState?.isPlayed ||
+        item.playedState?.state === "PLAYED" ||
+        item.resumePoint?.fully_played ||
+        item.resume_point?.fully_played
+    );
+    const progressPct =
+      played
+        ? 100
+        : duration > 0 && resumePos > 0
+          ? Math.min(99, Math.max(2, Math.round((resumePos / duration) * 100)))
+          : 0;
+    const releaseDate = formatReleaseDate(
+      item.releaseDate || item.release_date || item.publishDate
+    );
+    const desc = String(item.description || item.htmlDescription || "")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    return {
+      uri,
+      title: item.name || item.title || `Episode ${idx + 1}`,
+      artist: parentTitle || "",
+      albumName: releaseDate || "",
+      albumUri: parentUri || "",
+      duration,
+      image: resolveFirstImage(item.images, item.coverArt?.sources, parentImage),
+      index: idx + 1,
+      description: desc.length > 180 ? `${desc.slice(0, 177).trimEnd()}...` : desc,
+      releaseDate,
+      played,
+      resumePositionMs: resumePos,
+      progressPct,
+      isSpoken: true,
+    };
+  }
+
+  async _fetchSpokenDetail(uri, fallbackKind = "podcast") {
+    if (!this.showAPI) this._hydrateFromRegistryAndPlatform();
+    let targetUri = String(uri || "");
+    let resolvedKind = fallbackKind;
+
+    if (
+      (targetUri.includes(":episode:") || targetUri.includes(":chapter:")) &&
+      this.showAPI &&
+      typeof this.showAPI.getEpisodeOrChapter === "function"
+    ) {
+      try {
+        const ep = await this.showAPI.getEpisodeOrChapter(targetUri);
+        const parentUri = ep?.show?.uri || ep?.audiobook?.uri || "";
+        if (parentUri) {
+          targetUri = parentUri;
+          if (parentUri.includes(":audiobook:")) resolvedKind = "audiobook";
+        }
+      } catch {
+        // continue with targetUri
+      }
+    }
+
+    if (this.showAPI && typeof this.showAPI.getMetadata === "function") {
+      try {
+        const [meta, contents] = await Promise.all([
+          this.showAPI.getMetadata(targetUri),
+          typeof this.showAPI.getContents === "function"
+            ? this.showAPI.getContents(targetUri, { offset: 0, limit: 100 })
+            : Promise.resolve(null),
+        ]);
+        if (meta && (meta.name || meta.uri)) {
+          const isBook =
+            resolvedKind === "audiobook" ||
+            targetUri.includes(":audiobook:") ||
+            meta.type === "audiobook" ||
+            meta.mediaType === "audiobook" ||
+            Boolean(meta.authors?.length);
+          const kind = isBook ? "audiobook" : "podcast";
+          const title = meta.name || (isBook ? "Audiobook" : "Podcast");
+          const authors = Array.isArray(meta.authors)
+            ? meta.authors.map((a) => a?.name || a).filter(Boolean).join(", ")
+            : "";
+          const publisher =
+            authors ||
+            meta.publisher?.name ||
+            (typeof meta.publisher === "string" ? meta.publisher : "") ||
+            (isBook ? "Audiobook" : "Podcast");
+          const image = resolveFirstImage(meta.images, meta.coverArt?.sources, meta.coverArt);
+          const rawItems = contents?.items || meta.episodes?.items || meta.chapters?.items || [];
+          const tracks = rawItems
+            .map((it, idx) => this._normalizeSpokenItem(it, idx, title, targetUri, image))
+            .filter(Boolean);
+          const totalCount = contents?.totalLength || contents?.totalCount || tracks.length;
+          const unit = isBook ? "chapter" : "episode";
+          const desc = String(meta.description || "")
+            .replace(/<[^>]+>/g, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+          return {
+            uri: meta.uri || targetUri,
+            kind,
+            title,
+            subtitle: publisher,
+            meta: totalCount ? `${totalCount} ${unit}${totalCount === 1 ? "" : "s"}` : "",
+            description: desc,
+            image,
+            tracks,
+          };
+        }
+      } catch {
+        // fall through to Web API
+      }
+    }
+
+    const id = uriToId(targetUri);
+    const isBook = resolvedKind === "audiobook" || targetUri.includes(":audiobook:");
+    if (isBook) {
+      const book = await this.webApi(`/audiobooks/${encodeURIComponent(id)}`);
+      const title = book?.name || "Audiobook";
+      const authors = (book?.authors || []).map((a) => a?.name).filter(Boolean).join(", ");
+      const image = resolveImageUrl(book?.images);
+      const rawChapters = book?.chapters?.items || [];
+      const tracks = rawChapters
+        .map((it, idx) => this._normalizeSpokenItem(it, idx, title, targetUri, image))
+        .filter(Boolean);
+      const total = book?.total_chapters || tracks.length;
+      return {
+        uri: book?.uri || targetUri,
+        kind: "audiobook",
+        title,
+        subtitle: authors || book?.publisher || "Audiobook",
+        meta: total ? `${total} chapter${total === 1 ? "" : "s"}` : "",
+        description: book?.description || "",
+        image,
+        tracks,
+      };
+    }
+
+    const show = await this.webApi(`/shows/${encodeURIComponent(id)}`);
+    const title = show?.name || "Podcast";
+    const image = resolveImageUrl(show?.images);
+    const rawEpisodes = show?.episodes?.items || [];
+    const tracks = rawEpisodes
+      .map((it, idx) => this._normalizeSpokenItem(it, idx, title, targetUri, image))
+      .filter(Boolean);
+    const total = show?.total_episodes || tracks.length;
+    return {
+      uri: show?.uri || targetUri,
+      kind: "podcast",
+      title,
+      subtitle: show?.publisher || "Podcast",
+      meta: total ? `${total} episode${total === 1 ? "" : "s"}` : "",
+      description: show?.description || "",
+      image,
+      tracks,
+    };
   }
 
   // ---------- Custom Detail Views: Album, Playlist/Radio, Artist ----------
@@ -3827,12 +6011,15 @@ class SpotifyBridge {
         if (alb) {
           const img = resolveImageUrl(alb.coverArt?.sources);
           const rawTracks = alb.tracksV2?.items || alb.tracks?.items || [];
-          const artistsList = alb.artists?.items || [];
+          const artistsList = (alb.artists?.items || [])
+            .map((a) => ({ name: a?.profile?.name || a?.name || "", uri: a?.uri || "" }))
+            .filter((a) => a.name);
           return {
             uri,
             kind: "album",
             title: alb.name || "",
-            subtitle: artistsList.map((a) => a?.profile?.name || a?.name).filter(Boolean).join(", "),
+            subtitle: artistsList.map((a) => a.name).join(", "),
+            artists: artistsList,
             artistUri: artistsList[0]?.uri || "",
             meta: [alb.type?.toLowerCase(), alb.date?.year, `${rawTracks.length} songs`]
               .filter(Boolean)
@@ -3840,12 +6027,16 @@ class SpotifyBridge {
             image: img,
             tracks: rawTracks.map((entry, i) => {
               const t = entry.track || entry;
+              const tArtists = (t.artists?.items || [])
+                .map((a) => ({ name: a?.profile?.name || a?.name || "", uri: a?.uri || "" }))
+                .filter((a) => a.name);
               return {
                 index: i + 1,
                 uri: t.uri,
                 title: t.name,
-                artist: (t.artists?.items || []).map((a) => a?.profile?.name || a?.name).filter(Boolean).join(", "),
-                artistUri: t.artists?.items?.[0]?.uri || "",
+                artist: tArtists.map((a) => a.name).join(", "),
+                artists: tArtists,
+                artistUri: tArtists[0]?.uri || "",
                 duration: t.duration?.totalMilliseconds || 0,
                 image: img,
               };
@@ -3861,25 +6052,35 @@ class SpotifyBridge {
     const id = uriToId(uri);
     const data = await this.webApi(`/albums/${id}`);
     const img = resolveImageUrl(data.images);
+    const albumArtists = (data.artists || [])
+      .map((a) => ({ name: a?.name || "", uri: a?.uri || "" }))
+      .filter((a) => a.name);
     return {
       uri: data.uri || uri,
       kind: "album",
       title: data.name,
-      subtitle: (data.artists || []).map((a) => a.name).join(", "),
-      artistUri: data.artists?.[0]?.uri || "",
+      subtitle: albumArtists.map((a) => a.name).join(", "),
+      artists: albumArtists,
+      artistUri: albumArtists[0]?.uri || "",
       meta: [data.album_type, (data.release_date || "").slice(0, 4), `${data.total_tracks || 0} songs`]
         .filter(Boolean)
         .join(" · "),
       image: img,
-      tracks: (data.tracks?.items || []).map((t, i) => ({
-        index: i + 1,
-        uri: t.uri,
-        title: t.name,
-        artist: (t.artists || []).map((a) => a.name).join(", "),
-        artistUri: t.artists?.[0]?.uri || "",
-        duration: t.duration_ms || 0,
-        image: img,
-      })),
+      tracks: (data.tracks?.items || []).map((t, i) => {
+        const tArtists = (t.artists || [])
+          .map((a) => ({ name: a?.name || "", uri: a?.uri || "" }))
+          .filter((a) => a.name);
+        return {
+          index: i + 1,
+          uri: t.uri,
+          title: t.name,
+          artist: tArtists.map((a) => a.name).join(", "),
+          artists: tArtists,
+          artistUri: tArtists[0]?.uri || "",
+          duration: t.duration_ms || 0,
+          image: img,
+        };
+      }),
     };
   }
 
@@ -3902,7 +6103,10 @@ class SpotifyBridge {
       const tracks = [];
       for (const entry of rawItems) {
         const t = this._normalizeLovedTrack(entry?.itemV2?.data || entry, tracks.length + 1, entry);
-        if (t) tracks.push(t);
+        if (t) {
+          t.uid = entry?.uid || entry?.rowId || entry?.item?.uid || "";
+          tracks.push(t);
+        }
       }
       return tracks;
     };
@@ -3991,9 +6195,30 @@ class SpotifyBridge {
           }
         }
 
-        const rawItems = contents?.items || [];
-        const tracks = extractPlaylistTracks(rawItems);
+        let rawItems = contents?.items || [];
         const total = contents?.totalLength ?? meta?.totalLength ?? rawItems.length;
+        // Paginate beyond the first 200 tracks so large playlists load completely
+        if (
+          rawItems.length > 0 &&
+          total > rawItems.length &&
+          typeof this.playlistAPI.getContents === "function"
+        ) {
+          const maxTracks = Math.min(total, 2000);
+          let nextOffset = rawItems.length;
+          while (nextOffset < maxTracks) {
+            try {
+              const page = await this.playlistAPI.getContents(uri, { offset: nextOffset, limit: 200 });
+              const batch = page?.items || [];
+              if (!batch.length) break;
+              rawItems = rawItems.concat(batch);
+              nextOffset += batch.length;
+              if (batch.length < 200) break;
+            } catch {
+              break;
+            }
+          }
+        }
+        const tracks = extractPlaylistTracks(rawItems);
         recordMeta(meta, total);
 
         if (tracks.length > 0 || (meta?.name && total === 0 && contents)) {
@@ -4003,6 +6228,7 @@ class SpotifyBridge {
             uri,
             kind: radio ? "radio" : "playlist",
             title,
+            description: meta?.description || "",
             subtitle:
               meta?.owner?.displayName ||
               meta?.owner?.name ||
@@ -4180,6 +6406,59 @@ class SpotifyBridge {
     return this._getCachedDetail(uri, () => this._fetchArtist(uri), opts);
   }
 
+  _stripHtmlToText(raw) {
+    if (!raw) return "";
+    return String(raw)
+      .replace(/<\s*br\s*\/?>/gi, "\n")
+      .replace(/<\/\s*p\s*>/gi, "\n\n")
+      .replace(/<[^>]+>/g, "")
+      .replace(/&amp;/g, "&")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;|&apos;/g, "'")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&nbsp;/g, " ")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+
+  _normalizeArtistRelease(r, fallbackType = "album") {
+    if (!r?.uri || !r?.name) return null;
+    const year = r.date?.year || (r.date?.isoString ? String(r.date.isoString).slice(0, 4) : "");
+    const dateKey =
+      r.date?.isoString ||
+      (r.date?.year
+        ? `${r.date.year}-${String(r.date.month || 1).padStart(2, "0")}-${String(r.date.day || 1).padStart(2, "0")}`
+        : "");
+    return {
+      uri: r.uri,
+      title: r.name,
+      year: year ? String(year) : "",
+      date: dateKey,
+      type: String(r.type || fallbackType || "album").toLowerCase(),
+      trackCount: Number(r.tracks?.totalCount ?? r.totalTracks ?? 0) || 0,
+      image: resolveImageUrl(r.coverArt?.sources || r.images),
+    };
+  }
+
+  _sortReleasesNewest(list) {
+    return [...list].sort((x, y) => {
+      if (x.date && y.date && x.date !== y.date) return y.date.localeCompare(x.date);
+      return (Number(y.year) || 0) - (Number(x.year) || 0);
+    });
+  }
+
+  _dedupeReleases(list) {
+    const seen = new Set();
+    const out = [];
+    for (const item of list) {
+      if (!item?.uri || seen.has(item.uri)) continue;
+      seen.add(item.uri);
+      out.push(item);
+    }
+    return out;
+  }
+
   async _fetchArtist(uri) {
     try {
       const data = await this.pathfinder("queryArtistOverview", { uri, locale: "" });
@@ -4187,18 +6466,22 @@ class SpotifyBridge {
       if (a) {
         const topTracks = (a.discography?.topTracks?.items || []).map((entry, i) => {
           const t = entry.track || entry;
+          const artistItems = t.artists?.items || [];
+          const artistUris = artistItems.map((x) => x?.uri).filter(Boolean);
           return {
             index: i + 1,
             uri: t.uri,
             title: t.name,
             artist:
-              (t.artists?.items || []).map((x) => x?.profile?.name).filter(Boolean).join(", ") ||
+              artistItems.map((x) => x?.profile?.name).filter(Boolean).join(", ") ||
               a.profile?.name ||
               "",
-            artistUri: uri,
+            artistUri: artistUris[0] || uri,
+            artistUris: artistUris.length ? artistUris : [uri],
             albumName: t.albumOfTrack?.name || "",
             albumUri: t.albumOfTrack?.uri || "",
             duration: t.duration?.totalMilliseconds || 0,
+            playcount: Number(t.playcount) || 0,
             image: resolveImageUrl(t.albumOfTrack?.coverArt?.sources),
           };
         });
@@ -4206,22 +6489,21 @@ class SpotifyBridge {
         const extractReleases = (group, label) =>
           (group?.items || []).flatMap((g) =>
             (g?.releases?.items || [g])
-              .filter((r) => r?.uri && r?.name)
-              .map((r) => ({
-                uri: r.uri,
-                title: r.name,
-                year: r.date?.year || "",
-                type: (r.type || label).toLowerCase(),
-                image: resolveImageUrl(r.coverArt?.sources),
-              }))
+              .map((r) => this._normalizeArtistRelease(r, label))
+              .filter(Boolean)
           );
 
-        const sortByYearDesc = (list) =>
-          [...list].sort((x, y) => (Number(y.year) || 0) - (Number(x.year) || 0));
-
-        const albums = sortByYearDesc(extractReleases(a.discography?.albums, "album"));
-        const singles = sortByYearDesc(extractReleases(a.discography?.singles, "single"));
-        const allReleases = sortByYearDesc([...albums, ...singles]);
+        const latestRelease = this._normalizeArtistRelease(a.discography?.latest, "single");
+        const albums = this._dedupeReleases(
+          this._sortReleasesNewest(extractReleases(a.discography?.albums, "album"))
+        );
+        const singles = this._dedupeReleases(
+          this._sortReleasesNewest(extractReleases(a.discography?.singles, "single"))
+        );
+        const allReleases = this._dedupeReleases(
+          this._sortReleasesNewest([...(latestRelease ? [latestRelease] : []), ...albums, ...singles])
+        );
+        const recentReleases = allReleases.slice(0, 12);
 
         const relatedArtists = (a.relatedContent?.relatedArtists?.items || [])
           .map((item) => {
@@ -4238,17 +6520,54 @@ class SpotifyBridge {
           })
           .filter(Boolean);
 
+        const monthlyListeners = Number(a.stats?.monthlyListeners) || 0;
+        const followers = Number(a.stats?.followers) || 0;
+        const worldRank = Number(a.stats?.worldRank) || 0;
+
+        const pickWidestImage = (...candidates) => {
+          for (const src of candidates) {
+            if (!src) continue;
+            if (Array.isArray(src) && src.length) {
+              const widest = [...src].sort(
+                (x, y) => (y?.width || y?.maxWidth || 0) - (x?.width || x?.maxWidth || 0)
+              )[0];
+              const url = resolveImageUrl(widest?.url || widest?.uri || "");
+              if (url) return url;
+            } else {
+              const url = resolveImageUrl(src);
+              if (url) return url;
+            }
+          }
+          return "";
+        };
+
+        const headerImage = pickWidestImage(
+          a.headerImage?.data?.sources,
+          a.visuals?.headerImage?.sources,
+          a.visuals?.gallery?.items?.[0]?.sources
+        );
+
         return {
           uri,
           kind: "artist",
           title: a.profile?.name || "",
-          subtitle: a.stats?.monthlyListeners
-            ? `${Number(a.stats.monthlyListeners).toLocaleString()} monthly listeners`
-            : "Artist",
+          subtitle: monthlyListeners
+            ? `${monthlyListeners.toLocaleString()} monthly listeners`
+            : followers
+              ? `${followers.toLocaleString()} followers`
+              : "Artist",
           image: resolveImageUrl(a.visuals?.avatarImage?.sources),
+          headerImage,
+          verified: Boolean(a.profile?.verified),
+          bio: this._stripHtmlToText(a.profile?.biography?.text || ""),
+          monthlyListeners,
+          followers,
+          worldRank,
+          latestRelease,
           topTracks,
           albums,
           singles,
+          recentReleases,
           allReleases,
           relatedArtists,
         };
@@ -4258,20 +6577,40 @@ class SpotifyBridge {
     }
 
     const id = uriToId(uri);
-    const [artist, albumsRes, relatedRes] = await Promise.all([
+    const [artist, albumsRes, topRes, relatedRes] = await Promise.all([
       this.webApi(`/artists/${id}`),
-      this.webApi(`/artists/${id}/albums?include_groups=album,single&limit=25`),
+      this.webApi(`/artists/${id}/albums?include_groups=album,single&limit=30`),
+      this.webApi(`/artists/${id}/top-tracks?market=from_token`).catch(() => null),
       this.webApi(`/artists/${id}/related-artists`).catch(() => null),
     ]);
-    const mappedReleases = (albumsRes.items || []).map((alb) => ({
-      uri: alb.uri,
-      title: alb.name,
-      year: (alb.release_date || "").slice(0, 4),
-      type: (alb.album_group || alb.album_type || "album").toLowerCase(),
-      image: resolveImageUrl(alb.images),
-    }));
+    const mappedReleases = this._dedupeReleases(
+      this._sortReleasesNewest(
+        (albumsRes.items || []).map((alb) => ({
+          uri: alb.uri,
+          title: alb.name,
+          year: (alb.release_date || "").slice(0, 4),
+          date: alb.release_date || "",
+          type: (alb.album_group || alb.album_type || "album").toLowerCase(),
+          trackCount: Number(alb.total_tracks) || 0,
+          image: resolveImageUrl(alb.images),
+        }))
+      )
+    );
     const albums = mappedReleases.filter((r) => r.type === "album");
     const singles = mappedReleases.filter((r) => r.type !== "album");
+    const topTracks = (topRes?.tracks || []).map((t, i) => ({
+      index: i + 1,
+      uri: t.uri,
+      title: t.name,
+      artist: (t.artists || []).map((x) => x?.name).filter(Boolean).join(", ") || artist.name || "",
+      artistUri: t.artists?.[0]?.uri || uri,
+      artistUris: (t.artists || []).map((x) => x?.uri).filter(Boolean),
+      albumName: t.album?.name || "",
+      albumUri: t.album?.uri || "",
+      duration: t.duration_ms || 0,
+      playcount: 0,
+      image: resolveImageUrl(t.album?.images),
+    }));
     const relatedArtists = (relatedRes?.artists || [])
       .filter((rel) => rel?.uri && rel?.name)
       .map((rel) => ({
@@ -4280,6 +6619,7 @@ class SpotifyBridge {
         image: resolveImageUrl(rel.images),
         kind: "artist",
       }));
+    const followers = Number(artist.followers?.total) || 0;
 
     return {
       uri,
@@ -4287,12 +6627,167 @@ class SpotifyBridge {
       title: artist.name,
       subtitle: (artist.genres || []).slice(0, 3).join(", ") || "Artist",
       image: resolveImageUrl(artist.images),
-      topTracks: [],
+      headerImage: "",
+      verified: false,
+      bio: "",
+      monthlyListeners: 0,
+      followers,
+      worldRank: 0,
+      latestRelease: mappedReleases[0] || null,
+      topTracks,
       albums,
       singles,
+      recentReleases: mappedReleases.slice(0, 12),
       allReleases: mappedReleases,
       relatedArtists,
     };
+  }
+
+  _trackMatchesArtist(track, artistUri, artistNameLower) {
+    if (!track) return false;
+    if (artistUri) {
+      if (track.artistUri === artistUri) return true;
+      if (Array.isArray(track.artistUris) && track.artistUris.includes(artistUri)) return true;
+    }
+    if (artistNameLower && track.artist) {
+      const names = String(track.artist)
+        .split(",")
+        .map((s) => s.trim().toLowerCase());
+      if (names.includes(artistNameLower)) return true;
+    }
+    return false;
+  }
+
+  async getArtistLikedTracks(artistUri, artistName = "") {
+    if (!artistUri) return [];
+    if (!this.libraryAPI || !this.cosmos) {
+      this._hydrateFromRegistryAndPlatform();
+    }
+    const id = uriToId(artistUri);
+    const artistNameLower = String(artistName || "").trim().toLowerCase();
+    const seen = new Set();
+    const results = [];
+
+    const pushNorm = (raw) => {
+      const norm = this._normalizeLovedTrack(raw, results.length + 1);
+      if (!norm || seen.has(norm.uri)) return;
+      seen.add(norm.uri);
+      results.push(norm);
+    };
+
+    // 1. Native Cosmos per-artist Liked Songs collection (fast, exact, covers full library)
+    if (id && this.cosmos && typeof this.cosmos.get === "function") {
+      try {
+        const res = await this.cosmos.get(
+          `sp://core-collection/unstable/@/list/tracks/artist/${id}?limit=100`
+        );
+        const list = res?.items || res?.body?.items || [];
+        for (const item of list) pushNorm(item);
+      } catch {
+        // fall through
+      }
+    }
+
+    // 2. Fallback: local LibraryAPI.getTracks scan (zero network calls)
+    if (!results.length && this.libraryAPI && typeof this.libraryAPI.getTracks === "function") {
+      try {
+        const res = await this.libraryAPI.getTracks({ offset: 0, limit: 500 });
+        for (const raw of res?.items || []) {
+          const norm = this._normalizeLovedTrack(raw, results.length + 1);
+          if (norm && !seen.has(norm.uri) && this._trackMatchesArtist(norm, artistUri, artistNameLower)) {
+            seen.add(norm.uri);
+            results.push(norm);
+          }
+        }
+      } catch {
+        // silent
+      }
+    }
+
+    return results;
+  }
+
+  async _getRecentlyPlayedTrackPool(force = false) {
+    const now = Date.now();
+    if (!force && this._recentTracksCache && now - this._recentTracksCache.ts < 60000) {
+      return this._recentTracksCache.tracks;
+    }
+    if (!this.recentsAPI || !this.cosmos) {
+      this._hydrateFromRegistryAndPlatform();
+    }
+
+    const seen = new Set();
+    const tracks = [];
+
+    const pushTrack = (raw, playedAt = 0) => {
+      const norm = this._normalizeLovedTrack(raw, tracks.length + 1);
+      if (!norm || seen.has(norm.uri)) return;
+      seen.add(norm.uri);
+      tracks.push({ ...norm, playedAt });
+    };
+
+    const walkRecentEntry = (entry) => {
+      if (!entry || typeof entry !== "object") return;
+      const ent = entry.item || entry.entity || entry.content?.data || entry;
+      const uri = ent?.uri || entry?.uri || "";
+      const ts = entry?.timestamp || entry?.lastPlayedTime || entry?.played_at || 0;
+      if (uri && uri.includes(":track:")) {
+        pushTrack(ent, ts);
+      }
+      if (Array.isArray(entry.groups)) {
+        for (const g of entry.groups) walkRecentEntry(g);
+      }
+      if (Array.isArray(entry.children)) {
+        for (const ch of entry.children) walkRecentEntry(ch);
+      }
+    };
+
+    if (this.recentsAPI && typeof this.recentsAPI.getContents === "function") {
+      try {
+        const res = await this.recentsAPI.getContents(0, 100, [], true);
+        const list = res?.items?.items || res?.items || res?.groups || [];
+        for (const entry of list) walkRecentEntry(entry);
+      } catch {
+        // fall through
+      }
+    }
+
+    if (tracks.length < 15) {
+      try {
+        const recent = await this.webApi("/me/player/recently-played?limit=50");
+        for (const entry of recent?.items || []) {
+          if (entry?.track) {
+            pushTrack(entry.track, entry.played_at || 0);
+          }
+        }
+      } catch {
+        // silent
+      }
+    }
+
+    this._recentTracksCache = { ts: now, tracks };
+    return tracks;
+  }
+
+  async getArtistRecentTracks(artistUri, artistName = "", opts = {}) {
+    if (!artistUri) return [];
+    const artistNameLower = String(artistName || "").trim().toLowerCase();
+    const pool = await this._getRecentlyPlayedTrackPool(Boolean(opts.force));
+    const matched = [];
+    for (const t of pool) {
+      if (this._trackMatchesArtist(t, artistUri, artistNameLower)) {
+        matched.push({ ...t, index: matched.length + 1 });
+      }
+    }
+    return matched;
+  }
+
+  async getArtistPersonalData(artistUri, artistName = "", opts = {}) {
+    const [likedTracks, recentTracks] = await Promise.all([
+      this.getArtistLikedTracks(artistUri, artistName).catch(() => []),
+      this.getArtistRecentTracks(artistUri, artistName, opts).catch(() => []),
+    ]);
+    return { likedTracks, recentTracks };
   }
 
   async getRadioUriForSeed(seedUri) {

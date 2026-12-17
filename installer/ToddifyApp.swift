@@ -467,7 +467,7 @@ final class InstallerModel: ObservableObject {
         }
     }
 
-    func installOrUpdate() {
+    func installOrUpdate(fromURL: Bool = false) {
         guard !busy else { return }
         busy = true
         isError = false
@@ -489,7 +489,18 @@ final class InstallerModel: ObservableObject {
                 if result.needsRestart {
                     statusMessage = "Installed v\(source.version). Click Restart Spotify to load Toddify."
                 } else {
-                    statusMessage = "Updated to v\(source.version). Press Cmd+R in Spotify (or click Restart Spotify)."
+                    statusMessage = "Updated to v\(source.version). Reloading Spotify..."
+                    if fromURL {
+                        let config = NSWorkspace.OpenConfiguration()
+                        config.activates = true
+                        NSWorkspace.shared.openApplication(at: spotifyAppURL, configuration: config) { _, _ in
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                                NSApp.terminate(nil)
+                            }
+                        }
+                    } else {
+                        statusMessage = "Updated to v\(source.version). Press Cmd+R in Spotify (or click Restart Spotify)."
+                    }
                 }
             } catch {
                 isError = true
@@ -533,7 +544,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         if url.host == "update" || url.path.contains("update") {
             Task { @MainActor in
-                self.model?.installOrUpdate()
+                self.model?.installOrUpdate(fromURL: true)
             }
         }
     }

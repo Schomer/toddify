@@ -91,6 +91,8 @@ export const icons = {
     svg('<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/>', s),
   bookmark: (s = 15) =>
     svg('<path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>', s),
+  library: (s = 15) =>
+    svg('<path d="M4 19.5V5"/><path d="M9.5 19.5V5"/><path d="m15 5 5 14.5"/>', s),
   bookmarkFilled: (s = 15) =>
     `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M19 21 12 17l-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>`,
   userPlus: (s = 15) =>
@@ -101,4 +103,26 @@ export const icons = {
     svg('<circle cx="13.5" cy="6.5" r=".75" fill="currentColor" stroke="none"/><circle cx="17.5" cy="10.5" r=".75" fill="currentColor" stroke="none"/><circle cx="8.5" cy="7.5" r=".75" fill="currentColor" stroke="none"/><circle cx="6.5" cy="12.5" r=".75" fill="currentColor" stroke="none"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.5-.75 1.5-1.69 0-.43-.18-.83-.44-1.12-.29-.29-.44-.65-.44-1.12a1.64 1.64 0 0 1 1.67-1.67h2c3.05 0 5.71-2.5 5.71-5.55C22 6.01 17.5 2 12 2z"/>', s),
   pip: (s = 15) =>
     svg('<rect x="3" y="4" width="18" height="15" rx="2"/><rect x="11" y="10" width="8" height="6" rx="1" fill="currentColor" stroke="none"/>', s),
+  video: (s = 15) =>
+    svg('<rect x="2.5" y="6" width="13.5" height="12" rx="2"/><path d="m16 10.5 5.5-3v9l-5.5-3z"/>', s),
+  monitor: (s = 15) =>
+    svg('<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/>', s),
+  podcast: (s = 15) =>
+    svg('<path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v1a7 7 0 0 1-14 0v-1"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/>', s),
+  skipBack15: (s = 18) =>
+    `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><text x="12" y="15" text-anchor="middle" font-size="7.5" font-weight="700" font-family="system-ui, -apple-system, sans-serif" fill="currentColor" stroke="none">15</text></svg>`,
+  skipForward15: (s = 18) =>
+    `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/><text x="12" y="15" text-anchor="middle" font-size="7.5" font-weight="700" font-family="system-ui, -apple-system, sans-serif" fill="currentColor" stroke="none">15</text></svg>`,
+  folder: (s = 16) =>
+    svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>', s),
+  edit: (s = 15) =>
+    svg('<path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>', s),
+  queue: (s = 15) =>
+    svg('<path d="M4 6h16"/><path d="M4 12h11"/><path d="M4 18h7"/><path d="m16 14 4 3-4 3z" fill="currentColor" stroke="none"/>', s),
+  grip: (s = 14) =>
+    `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.5"/><circle cx="15" cy="6" r="1.5"/><circle cx="9" cy="12" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="9" cy="18" r="1.5"/><circle cx="15" cy="18" r="1.5"/></svg>`,
+  checkSquare: (s = 15) =>
+    svg('<rect x="3" y="3" width="18" height="18" rx="3"/><path d="m8.5 12 2.5 2.5 4.5-5"/>', s),
+  square: (s = 15) =>
+    svg('<rect x="3" y="3" width="18" height="18" rx="3"/>', s),
 };
