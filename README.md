@@ -39,7 +39,7 @@
 ## Requirements & Notes
 
 - Requires **macOS 13 or later** and Spotify Desktop installed at `/Applications/Spotify.app`.
-- If Spotify updates itself and reverts to the standard interface, open **Toddify.app** and click **Install Toddify** again.
+- If Spotify updates itself and reverts to the standard interface, open **Toddify.app** — it will automatically re-apply Toddify and relaunch Spotify.
 
 ## Local Development
 

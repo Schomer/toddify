@@ -11,6 +11,7 @@ private let spotifyUnpackedURL = spotifyAppsDir.appendingPathComponent("xpui")
 private let markerName = ".toddify-patched"
 private let orderedModules = ["icons.js", "color.js", "spotify.js", "views.js", "main.js"]
 private let quickLaunchDefaultsKey = "toddify.quickLaunchSpotify"
+private let wasInstalledDefaultsKey = "toddify.wasInstalled"
 
 private var backupDirURL: URL {
     let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -390,15 +391,43 @@ func restoreStockSpotify() throws {
     try fm.copyItem(at: backupSpaURL, to: spotifySpaURL)
 }
 
-func restartSpotifyApp() {
+func launchOrRestartSpotify(completion: (() -> Void)? = nil) {
+    let openSpotify = {
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        NSWorkspace.shared.openApplication(at: spotifyAppURL, configuration: config) { _, _ in
+            DispatchQueue.main.async {
+                completion?()
+            }
+        }
+    }
+
     let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.spotify.client")
+    if running.isEmpty {
+        openSpotify()
+        return
+    }
     for app in running {
         app.terminate()
     }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-        let config = NSWorkspace.OpenConfiguration()
-        NSWorkspace.shared.openApplication(at: spotifyAppURL, configuration: config, completionHandler: nil)
+
+    func waitUntilTerminated(remainingAttempts: Int) {
+        if running.allSatisfy({ $0.isTerminated }) || remainingAttempts <= 0 {
+            openSpotify()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                waitUntilTerminated(remainingAttempts: remainingAttempts - 1)
+            }
+        }
     }
+
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+        waitUntilTerminated(remainingAttempts: 12)
+    }
+}
+
+func restartSpotifyApp() {
+    launchOrRestartSpotify()
 }
 
 @MainActor
@@ -484,6 +513,7 @@ final class InstallerModel: ObservableObject {
                     try applyToddifyPatch(source: source)
                 }.value
 
+                UserDefaults.standard.set(true, forKey: wasInstalledDefaultsKey)
                 refreshStatus()
                 showRestartSpotify = true
                 if result.needsRestart {
@@ -522,6 +552,7 @@ final class InstallerModel: ObservableObject {
                 try await Task.detached(priority: .userInitiated) {
                     try restoreStockSpotify()
                 }.value
+                UserDefaults.standard.set(false, forKey: wasInstalledDefaultsKey)
                 refreshStatus()
                 showRestartSpotify = true
                 statusMessage = "Restored original Spotify. Click Restart Spotify to finish."
@@ -530,6 +561,34 @@ final class InstallerModel: ObservableObject {
                 statusMessage = error.localizedDescription
             }
             busy = false
+        }
+    }
+
+    func autoReapplyAndLaunchSpotify() {
+        guard !busy else { return }
+        busy = true
+        isError = false
+        showRestartSpotify = false
+        statusMessage = "Spotify updated — re-applying Toddify..."
+
+        Task {
+            do {
+                let source = try await loadLatestSource()
+                let _ = try await Task.detached(priority: .userInitiated) {
+                    try applyToddifyPatch(source: source)
+                }.value
+
+                UserDefaults.standard.set(true, forKey: wasInstalledDefaultsKey)
+                refreshStatus()
+                statusMessage = "Re-applied v\(source.version). Launching Spotify..."
+                launchOrRestartSpotify {
+                    NSApp.terminate(nil)
+                }
+            } catch {
+                isError = true
+                statusMessage = error.localizedDescription
+                busy = false
+            }
         }
     }
 }
@@ -563,17 +622,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             let fm = FileManager.default
             let spotifyExists = fm.fileExists(atPath: spotifyAppURL.path)
+            guard spotifyExists else { return }
+
             let markerExists = fm.fileExists(atPath: spotifyUnpackedURL.appendingPathComponent(markerName).path)
             let spaExists = fm.fileExists(atPath: spotifySpaURL.path)
             let isInstalled = markerExists && !spaExists
-            guard spotifyExists && isInstalled else { return }
 
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            NSWorkspace.shared.openApplication(at: spotifyAppURL, configuration: config) { _, _ in
-                DispatchQueue.main.async {
-                    NSApp.terminate(nil)
+            if isInstalled {
+                UserDefaults.standard.set(true, forKey: wasInstalledDefaultsKey)
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                NSWorkspace.shared.openApplication(at: spotifyAppURL, configuration: config) { _, _ in
+                    DispatchQueue.main.async {
+                        NSApp.terminate(nil)
+                    }
                 }
+                return
+            }
+
+            let wasInstalled: Bool = {
+                if UserDefaults.standard.object(forKey: wasInstalledDefaultsKey) != nil {
+                    return UserDefaults.standard.bool(forKey: wasInstalledDefaultsKey)
+                }
+                return fm.fileExists(atPath: backupSpaURL.path)
+            }()
+
+            guard wasInstalled else { return }
+
+            Task { @MainActor in
+                self.model?.autoReapplyAndLaunchSpotify()
             }
         }
     }
